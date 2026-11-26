@@ -50,6 +50,14 @@
 .routine-workspace-import > .routine-timeline-panel { grid-column: 2; grid-row: 1; position: sticky; top: 20px; max-height: calc(100vh - 40px); overflow-y: auto; }
 .routine-workspace-import .routine-chat { height: 390px; }
 .routine-workspace-import .routine-textarea { min-height: 140px; }
+.routine-workspace-import > .routine-rf-input-panel,
+.routine-workspace-import > .routine-trades-panel { grid-column: 1; grid-row: 1; }
+.routine-workspace-rf-excel > .routine-chat-panel { grid-row: 2; }
+.routine-workspace-rf-excel > .routine-timeline-panel { grid-row: 1 / span 2; }
+.routine-rf-input-panel > label { display: block; margin-bottom: 6px; }
+.routine-rf-input-panel #routine-rf-mode-panel { margin: 18px 0; }
+.routine-rf-input-panel #routine-rf-import-mode label { display: block; margin: 8px 0; }
+.routine-trades-panel .routine-actions label { display: block; margin-bottom: 6px; }
 .routine-staged-preview { display: flex; flex-direction: column; gap: 14px; box-shadow: none; background: #fbfcfe; }
 .routine-preview-flow { display: grid; gap: 10px; padding-left: 22px; margin: 0; color: #475569; font-size: 13px; }
 .routine-preview-empty { padding: 25px 16px; border: 1px dashed #cbd5e1; border-radius: 10px; text-align: center; color: #64748b; background: #fff; font-size: 12px; }
@@ -126,4 +134,5 @@
 }
 @media (max-width: 1000px) { .routine-workspace-import { grid-template-columns: minmax(0, 1fr); } .routine-workspace-import > .routine-timeline-panel { grid-column: 1; grid-row: 2; position: static; max-height: none; } .routine-metric { flex-direction: column; gap: 4px; padding: 0 12px; } }
 @media (max-width: 900px) { .routines-page { --routine-sidebar-left: 20px; --routine-sidebar-top: 90px; } }
+@media (max-width: 1000px) { .routine-workspace-rf-excel > .routine-timeline-panel { grid-row: 3; } }
 @media (max-width: 700px) { .routine-shell { grid-template-columns: minmax(0, 1fr); } .routine-shell > .routine-main { grid-column: 1; } .routine-shell-activities > .routine-main { grid-column: 1; grid-row: 3; } .routine-activities-panel { grid-column: 1; grid-row: 2; } .routine-sidebar { position: static; width: auto; max-height: none; overflow-y: visible; } .routine-menu-button { display: inline-block; width: auto; } .routine-menu-group { margin-top: 12px; } .routine-panel { padding: 16px; } .routine-quote-counts { padding: 12px 0; } .routine-metric-value { font-size: 22px; } .routine-metric-label { font-size: 10px; } }

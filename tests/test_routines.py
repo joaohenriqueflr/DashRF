@@ -1544,6 +1544,7 @@ class ConversationTransportTests(unittest.TestCase):
         self.assertEqual(request["tools"], [{"type": "function", "function": {
             "name": "save_quotes", "parameters": {"type": "object", "properties": {}}}}])
         self.assertFalse(request["store"])
+        self.assertNotIn("metadata", request)
         self.assertFalse(request["parallel_tool_calls"])
         self.assertNotIn("include", request)
         self.assertEqual(result.items, output[1:])

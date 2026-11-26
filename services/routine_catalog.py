@@ -29,6 +29,35 @@ IMPORT_ACTIVITIES = {
 }
 
 
+RF_INPUT_ROUTINES = (
+    ('RF_POSITIONS', 'Input Posições RF', '08:30', 'WEEKDAYS', None, 'FIXED_INCOME_PORTFOLIO_POSITION'),
+    ('RF_CASHFLOWS', 'Input Fluxos RF', '08:30', 'WEEKLY', 0, 'FIXED_INCOME_SCHEDULE'),
+    ('RF_SECURITY_MASTER', 'Input Cadastro RF', '08:30', 'WEEKLY', 0, 'FIXED_INCOME_SECURITY_CLASSIFICATION'),
+    ('RF_TRADES', 'Input Negócios RF', '09:00', 'WEEKDAYS', None, None),
+)
+
+
+def install_rf_catalog(conn):
+    """Install RF input workspaces without overwriting local customizations."""
+    from services.routine_schema import activity_values
+
+    for order, (routine_id, name, deadline, recurrence, weekday, target) in enumerate(RF_INPUT_ROUTINES, 30):
+        scripted = routine_id == 'RF_TRADES'
+        description = ('Leitura de CSVs por script Python, com datas inicial e final e retorno em DataFrame.' if scripted else
+                       'Receber Excel, selecionar colunas úteis, validar e revisar antes da gravação.')
+        conn.execute("""INSERT OR IGNORE INTO UGM_ROUTINES
+            (ID_ROUTINE,NM_ROUTINE,DS_ROUTINE,NM_GROUP,LAYOUT_KEY,DISPLAY_ORDER)
+            VALUES(?,?,?,'Operations',?,?)""", (routine_id, name, description, 'python_dataframe' if scripted else 'excel_input', order))
+        options = dict(presentation='python_dataframe' if scripted else 'excel_input',
+            implementation_status='pending_script' if scripted else 'mock', target_table=target,
+            import_mode_required=routine_id in ('RF_POSITIONS', 'RF_CASHFLOWS'))
+        values = dict(ID_ACTIVITY=routine_id + ':INPUT', ID_ROUTINE=routine_id, NM_ACTIVITY=name,
+            DS_ACTIVITY=description, PROMPT_KEY=routine_id, DEADLINE_TIME=deadline,
+            RECURRENCE=recurrence, WEEKDAY=weekday, DISPLAY_ORDER=0, **activity_values(options))
+        fields = ','.join(values)
+        conn.execute(f"INSERT OR IGNORE INTO UGM_ROUTINE_ACTIVITIES({fields}) VALUES({','.join('?' for _ in values)})", tuple(values.values()))
+
+
 def mock_prompt(activity_name):
     return (
         f'Você é o assistente da atividade {activity_name}. Este é um prompt mock, em preparação.\n\n'
@@ -92,3 +121,13 @@ def install_mock_prompts(store, model):
         for key, name, _source, _deadline in activities:
             store.seed('routines', key, mock_prompt(name), model,
                        comment='Mock: layout de importação; contrato de dados será definido na próxima etapa.')
+    install_rf_mock_prompts(store, model)
+
+
+def install_rf_mock_prompts(store, model):
+    """Only the Excel activities have prompt placeholders; trades never uses AI."""
+    for key, name, *_ in RF_INPUT_ROUTINES:
+        if key == 'RF_TRADES':
+            continue
+        store.seed('routines', key, mock_prompt(name), model,
+                   comment='Mock: carga Excel RF; mapeamento e persistência ainda não habilitados.')

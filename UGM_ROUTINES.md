@@ -18,7 +18,7 @@ Não existem mais `UGM_ROUTINE_SCHEDULE`, `UGM_ROUTINE_ACTIVITY_COMPLETIONS`, `U
 
 ## Atividades e horários
 
-Cada atividade representa uma ação e possui no máximo um horário, na própria coluna `DEADLINE_TIME`. `RECURRENCE` aceita `DAILY`, `WEEKDAYS` e `MANUAL`. `NULL` representa ausência de horário. A recorrência repete a ocorrência em outro dia; ações semelhantes em horários diferentes são atividades diferentes.
+Cada atividade representa uma ação e possui no máximo um horário, na própria coluna `DEADLINE_TIME`. `RECURRENCE` aceita `DAILY`, `WEEKDAYS`, `WEEKLY` e `MANUAL`. Em `WEEKLY`, `WEEKDAY` identifica o dia (0 = segunda-feira, 6 = domingo). `NULL` em `DEADLINE_TIME` representa ausência de horário. A recorrência repete a ocorrência em outro dia; ações semelhantes em horários diferentes são atividades diferentes.
 
 A NTN-B começa com:
 
@@ -63,6 +63,47 @@ install_mock_prompts(store, model)
 
 Na próxima etapa, cada atividade poderá receber seu próprio contrato e suas ferramentas. A apresentação continuará compartilhada; a gravação seguirá o executor transacional com revisão, confirmação, substituição e auditoria já existentes.
 
+## Inputs RF
+
+As quatro rotinas têm uma atividade própria e usam os horários como prazos em São Paulo, sem execução automática pelo relógio:
+
+| Rotina | Atividade | Agenda | Entrada |
+|---|---|---|---|
+| `RF_POSITIONS` — Input Posições RF | `RF_POSITIONS:INPUT` | Segunda a sexta, 08:30 | Excel |
+| `RF_CASHFLOWS` — Input Fluxos RF | `RF_CASHFLOWS:INPUT` | Segunda-feira, 08:30 | Excel |
+| `RF_SECURITY_MASTER` — Input Cadastro RF | `RF_SECURITY_MASTER:INPUT` | Segunda-feira, 08:30 | Excel |
+| `RF_TRADES` — Input Negócios RF | `RF_TRADES:INPUT` | Segunda a sexta, 09:00 | Script CSV, com datas inicial e final |
+
+O upgrade da agenda instala esse catálogo uma vez nos bancos que ainda não têm `WEEKDAY`. A migração preserva atividades, permissões, históricos e índices existentes. Novos bancos também recebem o catálogo. Para instalação explícita, use `install_rf_catalog(conn)` após `engine.ensure_schema()`; a função não sobrescreve definições existentes.
+
+As três telas Excel estão em preparação: apresentam seletor de arquivo e data de referência, mas a preparação/gravação permanece desabilitada até definir os contratos e implementar o motor de mapeamento. Os destinos configurados são, respectivamente, `FIXED_INCOME_PORTFOLIO_POSITION`, `FIXED_INCOME_SCHEDULE` e `FIXED_INCOME_SECURITY_CLASSIFICATION`. Colunas extras deverão ser ignoradas explicitamente na prévia.
+
+Posições e Fluxos exigem que o usuário escolha a operação a cada carga, sem opção pré-selecionada:
+
+- **Carga completa:** propor a substituição do conjunto da data selecionada e exibir as exclusões antes de confirmar.
+- **Adição parcial:** propor somente novos registros; chaves existentes são conflitos.
+- **Edição parcial:** propor alterações somente nos registros identificados; preservar os demais.
+
+### Bloco para o script de negócios UBS
+
+`services/rf_trade_script.py` contém os dois pontos de integração:
+
+```python
+def read_trades(data_inicio: date, data_fim: date):
+    # Insira o script que lê os CSVs e aplica o período inclusivo.
+    return df_negocios  # pandas.DataFrame, com todos os negócios
+
+def write_trades(conn, dataframe, *, username, execution_id):
+    # Mapear as colunas e gravar com conn.execute / conn.executemany.
+    return {"inserted": 100, "updated": 20, "unchanged": 5}
+```
+
+As datas vêm de dois `DatePickerSingle` dedicados, são obrigatórias e precisam formar um intervalo válido. O script recebe objetos `datetime.date`; não recebe texto do chat. Após configurar cada bloco, altere sua respectiva flag: `SCRIPT_CONFIGURED` e `SQLITE_WRITER_CONFIGURED`. O botão **Executar importação** fica desabilitado até ambos estarem configurados. Nenhum prompt ou chamada à IA é utilizado.
+
+A leitura ocorre fora da transação de escrita. O writer recebe a conexão do executor e deve definir a tabela de destino, as colunas, as chaves e o tratamento de reprocessamentos. Ele não deve abrir outra conexão, executar commit, nem usar `DataFrame.to_sql` com a conexão SQLite bruta, pois isso pode comprometer a atomicidade. A aplicação não presume um schema de negócios a partir do DataFrame.
+
+A gravação e o sucesso da execução são confirmados na mesma transação. Falhas revertem o lote e ficam no histórico; uma nova tentativa é permitida. Um DataFrame vazio não chama o writer nem conclui a atividade. A primeira importação não vazia bem-sucedida conclui a ocorrência de hoje; novas execuções podem processar outros períodos sem criar outra conclusão diária. O histórico armazena datas, contagens, nomes das colunas e o resumo do writer, sem copiar o DataFrame para a IA ou para o log. Uma execução em andamento bloqueia outra leitura simultânea da atividade.
+
 ## Colunas de configuração
 
 As configurações comuns ficam visíveis em `UGM_ROUTINE_ACTIVITIES`:
@@ -71,7 +112,7 @@ As configurações comuns ficam visíveis em `UGM_ROUTINE_ACTIVITIES`:
 - `WORKFLOW`: `quote_import` para a importação restrita ou `assistant` para chat com ferramentas.
 - `QUOTE_MODE`: `RATE` ou `DI_SPREAD`.
 - `SOURCES_JSON`, `INSTRUMENT_TYPES_JSON`, `EXCLUDED_INSTRUMENT_TYPES_JSON`: listas curtas de nomes, sem um objeto genérico envolvendo as configurações.
-- `DEADLINE_TIME`, `RECURRENCE`, `COMPLETION_ACTION`: quando a atividade está prevista e qual ação a conclui.
+- `DEADLINE_TIME`, `RECURRENCE`, `WEEKDAY`, `COMPLETION_ACTION`: quando a atividade está prevista e qual ação a conclui.
 - `OPTIONS_JSON`: somente extensões que não possuem uma coluna própria.
 
 Não há herança implícita de configuração da rotina. O grupo fica em `UGM_ROUTINES.NM_GROUP`; prompt e configuração operacional ficam na atividade. Alterar uma coluna da atividade altera aquela atividade.

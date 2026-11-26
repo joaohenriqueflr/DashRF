@@ -34,7 +34,7 @@ class AIServiceTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as conn, conn:
             self.assertEqual(conn.execute("SELECT FL_ACTIVE FROM AI_PROMPTS WHERE PROMPT_ID = ?", (original.id,)).fetchone()[0], 0)
 
-    def test_strict_stateless_sdk_request_and_prompt_metadata(self):
+    def test_strict_stateless_sdk_request_keeps_prompt_provenance_in_local_audit(self):
         self.store.save_version("screening", "extract", "Extract test fields", "model-from-sqlite",
                                 comment="DEVELOPMENT_NOTE_ONLY: used by the screening callback")
         client = Mock()
@@ -56,7 +56,12 @@ class AIServiceTests(unittest.TestCase):
             self.assertNotIn(field, args)
         self.assertNotIn("tools", args)
         self.assertNotIn("previous_response_id", args)
-        self.assertEqual(args["metadata"]["feature"], "screening")
+        # Chat Completions rejects metadata when store=False.
+        self.assertNotIn("metadata", args)
+        row, = self.audit_rows()
+        self.assertEqual(row["FEATURE"], "screening")
+        prompt = self.store.get_active("screening", "extract")
+        self.assertEqual((row["PROMPT_ID"], row["PROMPT_VERSION"]), (prompt.id, prompt.version))
         self.assertEqual(args["model"], "model-from-sqlite")
         self.assertEqual(result.data, {"value": 123})
         self.assertNotIn("DEVELOPMENT_NOTE_ONLY", json.dumps(args))

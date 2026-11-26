@@ -143,8 +143,9 @@ send Responses-only parameters or encrypted reasoning state.
 Choose a model supporting Chat Completions and strict JSON Schema outputs.
 For versioned edits, the generic `PromptStore.save_version(feature, key,
 instructions, model)` method creates a new active row atomically and retains
-previous versions. Each API request carries the selected prompt ID/version in its
-metadata.
+previous versions. Each request's local SQLite audit records the selected prompt
+ID/version and feature. Chat Completions requests omit API `metadata` because
+the API accepts it only with `store=True`, while this application uses `store=False`.
 
 `COMMENT` is free-form documentation stored only in SQLite; it is not included in
 the model instructions or input. Existing RFQ prompt rows include the relevant

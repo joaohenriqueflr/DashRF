@@ -16,7 +16,7 @@ from services.openai_client import AIError, OpenAIService
 from services.ai_audit import AIRequestLog
 from services.prompts import PromptStore
 from services import routine_tools
-from services.routine_activities import RoutineActivities, activity_filter
+from services.routine_activities import RoutineActivities, activity_filter, occurs_on
 from services.routine_schema import ensure_routine_schema
 
 OPERATIONAL_TZ = ZoneInfo("America/Sao_Paulo")
@@ -153,10 +153,15 @@ class RoutineService(RoutineActivities):
 
     def is_table_import(self, routine_id, activity_id=None):
         activity = self.load_activity(routine_id, activity_id)
-        return self._is_quote_import(activity) or activity['CONFIG_JSON'].get('presentation') == 'table_import'
+        return self._is_quote_import(activity) or activity['CONFIG_JSON'].get('presentation') in ('table_import', 'excel_input', 'python_dataframe')
 
     @staticmethod
     def staged_message(activity):
+        if activity['CONFIG_JSON'].get('presentation') == 'excel_input':
+            return (f"{activity['NM_ACTIVITY']} está em preparação. O Excel será analisado para selecionar as colunas úteis, "
+                    'validar o lote completo e apresentar a prévia para confirmação. '
+                    'Em Posições e Fluxos, escolha carga completa, adição parcial ou edição parcial nos campos da rotina. '
+                    'O mapeamento e a gravação ainda não estão habilitados.')
         text = (f"{activity['NM_ACTIVITY']} está em preparação. O fluxo previsto é receber a tabela, interpretar e validar "
                 'as informações e apresentar uma prévia para sua revisão e confirmação. '
                 'O formato da tabela e o destino dos dados serão definidos na próxima etapa. A importação ainda não está habilitada.')
@@ -186,7 +191,7 @@ class RoutineService(RoutineActivities):
     def load_routine_tools(self, routine_id, activity_id=None):
         with self.connection() as conn:
             activity=self._activity_scope(conn,routine_id,activity_id)
-            if self._is_staged(activity):
+            if self._is_staged(activity) or activity['CONFIG_JSON'].get('presentation') == 'python_dataframe':
                 return []
             configured=[_decode(row) for row in conn.execute(
                 "SELECT * FROM UGM_ROUTINE_ACTIVITY_TOOLS WHERE ID_ACTIVITY=? AND FL_ACTIVE=1 ORDER BY NM_TOOL",
@@ -195,6 +200,8 @@ class RoutineService(RoutineActivities):
 
     def _tool(self, conn, routine_id, name, activity_id=None):
         activity=self._activity_scope(conn,routine_id,activity_id)
+        if activity['CONFIG_JSON'].get('presentation') == 'python_dataframe':
+            raise ValueError('Use os campos de datas e o botão dedicado da rotina de negócios RF.')
         if self._is_staged(activity):
             raise ValueError('Esta atividade está em preparação. O contrato de importação ainda será definido.')
         row=conn.execute("SELECT * FROM UGM_ROUTINE_ACTIVITY_TOOLS WHERE ID_ACTIVITY=? AND NM_TOOL=? AND FL_ACTIVE=1",
@@ -314,7 +321,7 @@ class RoutineService(RoutineActivities):
     def _completes_activity(self, activity, tool_name, handler, dt_ref):
         action=activity["COMPLETION_ACTION"]
         completes=(handler.write and not action) or action==tool_name
-        if completes and activity["RECURRENCE"]=="WEEKDAYS" and date.fromisoformat(dt_ref).weekday()>=5:
+        if completes and not occurs_on(activity, date.fromisoformat(dt_ref)):
             raise ValueError("This activity is not scheduled for this date.")
         return completes
 
@@ -599,7 +606,7 @@ class RoutineService(RoutineActivities):
         result=dict(activity)
         activity_id=activity["ID_ACTIVITY"]
         has_schedule=activity["RECURRENCE"]!="MANUAL" or activity["DEADLINE_TIME"] is not None
-        occurs=activity["RECURRENCE"]!="WEEKDAYS" or day.weekday()<5
+        occurs=occurs_on(activity, day)
         deadline=datetime.combine(day,time.fromisoformat(activity["DEADLINE_TIME"]),OPERATIONAL_TZ) if activity["DEADLINE_TIME"] and occurs else None
         rows=conn.execute("SELECT ID_EXECUTION,STATUS,TS_EXECUTION,USERNAME,FL_COMPLETES_ACTIVITY FROM UGM_ROUTINE_EXECUTIONS WHERE ID_ACTIVITY=? AND DT_REF=? ORDER BY ID_EXECUTION DESC",(activity_id,day.isoformat())).fetchall()
         completed=next((r for r in rows if r["STATUS"]=="SUCCESS" and r["FL_COMPLETES_ACTIVITY"]),None)
@@ -660,7 +667,7 @@ class RoutineService(RoutineActivities):
                 deadline=datetime.fromisoformat(state["deadline"]) if state["deadline"] else None
                 minutes=(deadline-now).total_seconds()/60 if deadline else None
                 item={key:state[key] for key in ('ID_ACTIVITY','ID_ROUTINE','NM_ACTIVITY','DS_ACTIVITY','NM_ROUTINE','DS_ROUTINE',
-                    'DEADLINE_TIME','RECURRENCE','DISPLAY_ORDER','COMPLETION_ACTION','state','progress','deadline','completed_at',
+                    'DEADLINE_TIME','RECURRENCE','WEEKDAY','DISPLAY_ORDER','COMPLETION_ACTION','state','progress','deadline','completed_at',
                     'latest_status','latest_execution_id','has_schedule')}
                 item.update(category=row['NM_GROUP'],routine_order=row['ROUTINE_ORDER'],minutes_to_deadline=minutes,
                     attention=self._overview_attention(state['state'],state['progress'],state['latest_status'],minutes,attention_minutes))
@@ -681,9 +688,11 @@ class RoutineService(RoutineActivities):
             activity=self._activity_scope(conn,routine_id,activity_id)
             if self._is_staged(activity):
                 raise ValueError('Esta atividade está em preparação e ainda não pode ser concluída.')
+            if activity['CONFIG_JSON'].get('presentation') == 'python_dataframe':
+                raise ValueError('Esta atividade é concluída somente após a importação pelo script Python.')
             if self._is_quote_import(activity):
                 raise ValueError("A atividade é concluída automaticamente após a gravação da run.")
-            if activity['RECURRENCE']=='WEEKDAYS' and date.fromisoformat(day).weekday()>=5:
+            if not occurs_on(activity, date.fromisoformat(day)):
                 raise ValueError("This activity is not scheduled for this date.")
             previous=conn.execute("SELECT * FROM UGM_ROUTINE_EXECUTIONS WHERE ID_ACTIVITY=? AND DT_REF=? AND STATUS='SUCCESS' AND FL_COMPLETES_ACTIVITY=1",(activity_id,day)).fetchone()
             if previous:
@@ -693,6 +702,52 @@ class RoutineService(RoutineActivities):
                 FL_COMPLETES_ACTIVITY,TS_REQUEST,TS_EXECUTION,STATUS,INPUT_JSON,RESULT_JSON)
                 VALUES(?,?,?,?,'manual_complete',1,?,?,'SUCCESS','{}','{}')""",(routine_id,activity_id,day,username,stamp,stamp))
             return _decode(conn.execute("SELECT * FROM UGM_ROUTINE_EXECUTIONS WHERE ID_EXECUTION=?",(cursor.lastrowid,)).fetchone())
+
+    def run_rf_trade_import(self, username, data_inicio, data_fim, *, routine_id='RF_TRADES', activity_id='RF_TRADES:INPUT'):
+        """Run the trusted local adapter from the dedicated button, never an AI tool."""
+        from services import rf_trade_script as adapter
+
+        username = self._username(username)
+        start, end = adapter.parse_dates(data_inicio, data_fim)
+        with self.connection(immediate=True) as conn:
+            activity = self._activity_scope(conn, routine_id, activity_id)
+            if routine_id != 'RF_TRADES' or activity['CONFIG_JSON'].get('presentation') != 'python_dataframe':
+                raise ValueError('Selecione a rotina Input Negócios RF.')
+            if not adapter.is_configured():
+                raise ValueError('A leitura e a gravação dos negócios RF ainda não foram configuradas.')
+            if conn.execute("SELECT 1 FROM UGM_ROUTINE_EXECUTIONS WHERE ID_ACTIVITY=? AND STATUS='EXECUTING'", (activity_id,)).fetchone():
+                raise ValueError('Já existe uma importação de negócios RF em andamento.')
+            day = self.today()
+            cursor = conn.execute("""INSERT INTO UGM_ROUTINE_EXECUTIONS
+                (ID_ROUTINE,ID_ACTIVITY,DT_REF,USERNAME,NM_ACTION,TS_REQUEST,STATUS,INPUT_JSON)
+                VALUES(?,?,?,?,'import_rf_trades',?,'EXECUTING',?)""",
+                (routine_id, activity_id, day, username, self.now().isoformat(),
+                 _json({'data_inicio': start.isoformat(), 'data_fim': end.isoformat()})))
+            execution_id = cursor.lastrowid
+        try:
+            # CSV reading does not hold the operational database's write lock.
+            dataframe = adapter.extract_trades(start, end)
+            with self.connection(immediate=True) as conn:
+                activity = self._activity_scope(conn, routine_id, activity_id)
+                if activity['CONFIG_JSON'].get('presentation') != 'python_dataframe' or not adapter.is_configured():
+                    raise ValueError('A configuração da rotina mudou durante a leitura. Tente novamente.')
+                if dataframe.empty:
+                    result = {'rows_read': 0, 'columns': list(dataframe.columns), 'summary': {}}
+                    completes = False
+                else:
+                    summary = adapter.write_trades(conn, dataframe, username=username, execution_id=execution_id)
+                    if not isinstance(summary, dict):
+                        raise ValueError('A gravação deve retornar um resumo em dicionário.')
+                    result = {'rows_read': len(dataframe), 'columns': list(dataframe.columns), 'summary': summary}
+                    completes = occurs_on(activity, date.fromisoformat(day)) and not self._activity_completion(conn, activity_id, day)
+                conn.execute("""UPDATE UGM_ROUTINE_EXECUTIONS SET STATUS='SUCCESS',TS_EXECUTION=?,
+                    RESULT_JSON=?,FL_COMPLETES_ACTIVITY=? WHERE ID_EXECUTION=?""",
+                    (self.now().isoformat(), _json(result), int(completes), execution_id))
+        except Exception as exc:
+            with self.connection(immediate=True) as conn:
+                conn.execute("""UPDATE UGM_ROUTINE_EXECUTIONS SET STATUS='FAILED',TS_EXECUTION=?,ERROR_MESSAGE=?
+                    WHERE ID_EXECUTION=?""", (self.now().isoformat(), str(exc), execution_id))
+        return self.get_execution(execution_id, username, routine_id=routine_id, activity_id=activity_id)
 
     def _mark_ai_invalid(self, result, error_type, message):
         log_id = getattr(result, "log_id", None)
@@ -885,6 +940,8 @@ class RoutineService(RoutineActivities):
         dt_ref = self.today()
         with self.connection() as conn:
             routine = self._activity_scope(conn, routine_id, activity_id)
+            if routine['CONFIG_JSON'].get('presentation') == 'python_dataframe':
+                raise ValueError('Defina as datas nos campos da rotina e use Executar importação. Esta rotina não usa IA.')
             interaction_id = self._start_interaction(conn, routine_id, username, dt_ref, text.strip(), routine["ID_ACTIVITY"])
         try:
             if self._is_staged(routine):

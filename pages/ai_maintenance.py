@@ -7,13 +7,14 @@ import json
 import logging
 from pathlib import Path
 
-from dash import Input, Output, State, callback, ctx, dcc, html, no_update, register_page
+from dash import ALL as DASH_ALL, Input, Output, State, callback, clientside_callback, ctx, dcc, html, no_update, register_page
 from dash.exceptions import PreventUpdate
 import dash_ag_grid as dag
 import plotly.graph_objects as go
 
 from services.ai_maintenance import AIMaintenanceService, ALL, UNKNOWN, LOCAL_TZ, local_stamp, scope_value
 from services.prompts import PromptConflictError
+from services.activity_maintenance import ActivityMaintenanceService
 
 
 register_page(__name__, path="/ai-maintenance", name="AI Maintenance", title="AI Maintenance | UGM")
@@ -40,6 +41,68 @@ NUMERIC = {"REQUESTS", "HISTORICAL_RECORDS", "INPUT_TOKENS", "OUTPUT_TOKENS", "T
 
 def service():
     return AIMaintenanceService(DATABASE_PATH)
+
+
+def activity_service():
+    return ActivityMaintenanceService(DATABASE_PATH)
+
+
+def activity_maintenance_panel():
+    return html.Section(id="aim-activities-panel", style={"display": "none"}, children=[
+        dcc.Store(id="aim-act-selection"), dcc.Store(id="aim-act-refresh", data=0),
+        dcc.Store(id="aim-act-proposal"), dcc.Store(id="aim-act-scroll"),
+        html.Div(className="aim-activity-layout", children=[
+            html.Aside(className="aim-activity-sidebar", children=[
+                html.H2("Rotinas"), html.P("Configurar atividades existentes", className="aim-note"),
+                html.Div(id="aim-act-routines", **{"aria-label": "Rotinas disponíveis"}),
+            ]),
+            html.Aside(className="aim-activity-sidebar", children=[
+                html.H2("Atividades"), html.P("Escolha uma conversa", className="aim-note"),
+                html.Div(id="aim-act-activities", **{"aria-label": "Atividades da rotina"}),
+            ]),
+            html.Div(className="aim-activity-main", children=[
+                html.Div(id="aim-act-heading", children=html.H2("Selecione uma atividade à esquerda")),
+                html.Div(id="aim-act-feedback", role="status"),
+                html.Div(id="aim-act-workspace", style={"display": "none"}, children=[
+                    html.Div(className="aim-activity-workspace", children=[
+                        html.Section(className="aim-panel aim-activity-conversation", children=[
+                            html.Div("CONVERSA DE CONFIGURAÇÃO", className="aim-eyebrow"),
+                            html.P("Explique o comportamento, os inputs e o resultado esperado. O assistente pode tirar dúvidas antes de propor alterações.", className="aim-note"),
+                            dcc.Loading(html.Div(id="aim-act-chat", className="aim-activity-chat", **{"aria-live": "polite"}),
+                                        type="circle", color="#b30e20"),
+                            html.Div("Analisando o pedido e os exemplos…", id="aim-act-busy", className="aim-feedback",
+                                     style={"display": "none"}, role="status"),
+                            html.Label("Seu pedido", htmlFor="aim-act-text", className="aim-note"),
+                            dcc.Textarea(id="aim-act-text", value="", maxLength=20000, className="aim-activity-input",
+                                placeholder="Ex.: esta atividade deve ocorrer às segundas, às 08:30. O arquivo anexado mostra os dados recebidos…"),
+                            dcc.Upload(id="aim-act-upload", multiple=True,
+                                accept=".txt,.csv,.tsv,.json,.md,.html,.htm,.eml,.xlsx",
+                                max_size=10 * 1024 * 1024, className="aim-activity-upload",
+                                children=html.Div([html.Strong("Anexar exemplos"), " · arraste arquivos ou emails EML"])),
+                            html.Div(id="aim-act-upload-names", className="aim-note"),
+                            html.P("TXT, CSV, TSV, JSON, MD, HTML, EML e XLSX · até 5 por envio, 10 MB cada. Envie anexos de emails separadamente.", className="aim-note"),
+                            html.Div(className="aim-activity-send", children=[
+                                field("Modelo do assistente", dcc.Input(id="aim-act-model", type="text", className="aim-input")),
+                                button("Enviar pedido", "aim-act-send", primary=True, n_clicks=0),
+                            ]),
+                            html.Div(id="aim-act-review", className="aim-activity-review", style={"display": "none"}, children=[
+                                html.H3("Revisar alterações"), html.Div(id="aim-act-diff"),
+                                html.Div(className="aim-actions", children=[
+                                    button("Aplicar alterações", "aim-act-apply", primary=True, n_clicks=0),
+                                    button("Descartar proposta", "aim-act-cancel", n_clicks=0),
+                                ]),
+                            ]),
+                        ]),
+                        html.Aside(className="aim-activity-context", children=[
+                            html.Section(className="aim-panel", children=[html.H3("Configuração atual"), html.Div(id="aim-act-config")]),
+                            html.Section(className="aim-panel", children=[html.H3("Exemplos da conversa"), html.Div(id="aim-act-files")]),
+                            html.P("Horários em São Paulo. O cronograma acompanha prazos; não inicia execuções automáticas.", className="aim-note"),
+                        ]),
+                    ]),
+                ]),
+            ]),
+        ]),
+    ])
 
 
 def number(value):
@@ -142,15 +205,16 @@ def layout():
         html.Div(id="aim-shell", style={"display": "none"}, children=[
             html.Header(className="aim-header", children=[
                 html.Div([html.Div("UGM / ADMINISTRATION", className="aim-eyebrow"), html.H1("AI Maintenance"),
-                          html.P("Prompts, token consumption & investigation")]),
+                          html.P("Activity configuration, prompts, token consumption & investigation")]),
                 html.Div([html.Span("São Paulo time", className="aim-timezone"), button("Refresh", "aim-refresh")], className="aim-actions"),
             ]),
             html.Div(id="aim-feedback", role="status"),
             html.Div([button("← Back to investigation", "aim-back", disabled=True), html.Span(id="aim-refreshed")], className="aim-backbar"),
             dcc.Tabs(id="aim-tab", value="usage", className="aim-tabs", children=[
                 dcc.Tab(label=label, value=value, className="aim-tab", selected_className="aim-tab-selected")
-                for value, label in (("usage", "Usage"), ("prompts", "Prompts"), ("chats", "Routine chats"), ("requests", "AI request log"))
+                for value, label in (("activities", "Configurar atividades"), ("usage", "Usage"), ("prompts", "Prompts"), ("chats", "Routine chats"), ("requests", "AI request log"))
             ]),
+            activity_maintenance_panel(),
             html.Section(id="aim-usage-panel", children=[
                 html.Div(className="aim-usage-filters", children=[
                     field("Reference date", dcc.DatePickerSingle(id="aim-usage-date", date=today.isoformat(), max_date_allowed=today,
@@ -301,6 +365,213 @@ def switch_tab(tab):
             visible(tab == "chats"), visible(tab == "requests"), visible(tab == "chats"), visible(tab == "requests"),
             visible(tab == "chats"), visible(tab == "requests"),
             "Dates filter the chat operational date · São Paulo" if tab == "chats" else "Dates filter request start times · São Paulo")
+
+
+@callback(Output("aim-activities-panel", "style"), Input("aim-tab", "value"))
+def switch_activity_tab(tab):
+    return {} if tab == "activities" else {"display": "none"}
+
+
+clientside_callback("""function(children) {
+    window.requestAnimationFrame(function() {
+        var chat = document.getElementById('aim-act-chat');
+        if (chat) { chat.scrollTop = chat.scrollHeight; }
+    });
+    return null;
+}""", Output("aim-act-scroll", "data"), Input("aim-act-chat", "children"))
+
+
+RECURRENCE_LABELS = {"DAILY": "Todos os dias", "WEEKDAYS": "Segunda a sexta", "WEEKLY": "Semanal", "MANUAL": "Manual"}
+WEEKDAY_LABELS = ("segunda", "terça", "quarta", "quinta", "sexta", "sábado", "domingo")
+
+
+def activity_schedule_label(activity):
+    label = RECURRENCE_LABELS.get(activity.get("RECURRENCE"), "Manual")
+    if activity.get("RECURRENCE") == "WEEKLY" and activity.get("WEEKDAY") is not None:
+        label += " · " + WEEKDAY_LABELS[activity["WEEKDAY"]]
+    return label + " · " + (activity.get("DEADLINE_TIME") or "sem horário")
+
+
+@callback(Output("aim-act-routines", "children"), Output("aim-act-activities", "children"),
+          Input("current-user", "data"), Input("aim-act-selection", "data"),
+          Input("aim-act-refresh", "data"), Input("aim-tab", "value"), Input("aim-refresh", "n_clicks"))
+def activity_navigation(user, selection, _refresh, tab, _page_refresh):
+    engine = activity_service()
+    if not engine.authorized(user):
+        return [], []
+    if tab != "activities":
+        return no_update, no_update
+    try:
+        rows = engine.catalog(user)
+        routine_id = (selection or {}).get("routine") or (rows[0]["ID_ROUTINE"] if rows else None)
+        activity_id = (selection or {}).get("activity")
+        menu, seen, group = [], set(), None
+        for row in rows:
+            if row["ID_ROUTINE"] in seen:
+                continue
+            seen.add(row["ID_ROUTINE"])
+            if row["NM_GROUP"] != group:
+                group = row["NM_GROUP"]
+                menu.append(html.Div(group, className="routine-menu-group"))
+            menu.append(html.Button(row["NM_ROUTINE"], id={"type": "aim-act-routine", "routine": row["ID_ROUTINE"]},
+                n_clicks=0, type="button", className="routine-menu-button" + (" routine-menu-selected" if row["ID_ROUTINE"] == routine_id else "")))
+        activities = [html.Button([html.Strong(row["NM_ACTIVITY"]), html.Span(activity_schedule_label(row))],
+            id={"type": "aim-act-activity", "routine": routine_id, "activity": row["ID_ACTIVITY"]}, n_clicks=0, type="button",
+            className="aim-activity-choice" + (" aim-activity-choice-selected" if row["ID_ACTIVITY"] == activity_id else ""))
+            for row in rows if row["ID_ROUTINE"] == routine_id and row["ID_ACTIVITY"]]
+        return menu, activities or html.P("Nenhuma atividade ativa nesta rotina.", className="aim-note")
+    except Exception:
+        logger.exception("Could not load maintenance activity navigation")
+        return message("Não foi possível carregar as rotinas.", error=True), []
+
+
+@callback(Output("aim-act-selection", "data"),
+          Input({"type": "aim-act-routine", "routine": DASH_ALL}, "n_clicks"),
+          Input({"type": "aim-act-activity", "routine": DASH_ALL, "activity": DASH_ALL}, "n_clicks"),
+          Input("current-user", "data"), Input("aim-act-refresh", "data"),
+          State("aim-act-selection", "data"), prevent_initial_call=True)
+def choose_maintenance_activity(routine_clicks, activity_clicks, user, _refresh, selection):
+    if ctx.triggered_id == "current-user" or not activity_service().authorized(user):
+        return None
+    trigger = ctx.triggered_id
+    if not isinstance(trigger, dict):
+        if selection and selection.get("activity"):
+            rows = activity_service().catalog(user)
+            if not any(row["ID_ROUTINE"] == selection.get("routine") and row["ID_ACTIVITY"] == selection["activity"] for row in rows):
+                return {"routine": selection["routine"], "activity": None}
+        return no_update
+    if not any((routine_clicks if trigger["type"] == "aim-act-routine" else activity_clicks) or []):
+        raise PreventUpdate
+    rows = activity_service().catalog(user)
+    if not any(row["ID_ROUTINE"] == trigger["routine"] and (not trigger.get("activity") or row["ID_ACTIVITY"] == trigger["activity"]) for row in rows):
+        raise PreventUpdate
+    return {"routine": trigger["routine"], "activity": trigger.get("activity")}
+
+
+def maintenance_diff(proposal, snapshot):
+    if proposal["action"] == "delete":
+        return html.P("Excluir esta atividade dos menus e cronogramas e cancelar suas execuções pendentes de revisão. O histórico será preservado.", className="aim-error aim-feedback")
+    changes, activity = proposal["changes"], snapshot["activity"]
+    rows = []
+    for key, column, label in (("name", "NM_ACTIVITY", "Nome"), ("description", "DS_ACTIVITY", "Descrição")):
+        if changes[key] is not None:
+            rows.append(html.Tr([html.Th(label), html.Td(activity[column]), html.Td(changes[key])]))
+    if changes["schedule"]:
+        schedule = changes["schedule"]
+        after = dict(RECURRENCE=schedule["recurrence"], DEADLINE_TIME=schedule["deadline_time"], WEEKDAY=schedule["weekday"])
+        rows.append(html.Tr([html.Th("Cronograma"), html.Td(activity_schedule_label(activity)), html.Td(activity_schedule_label(after))]))
+    content = [html.Table([html.Thead(html.Tr([html.Th("Campo"), html.Th("Atual"), html.Th("Proposto")])), html.Tbody(rows)], className="aim-activity-diff")] if rows else []
+    if changes["instructions"] is not None:
+        original = (snapshot["prompt"] or {}).get("INSTRUCTIONS", "")
+        diff = "\n".join(difflib.unified_diff(original.splitlines(), changes["instructions"].splitlines(), fromfile="Prompt atual", tofile="Prompt proposto", lineterm=""))
+        content.extend([html.P("O novo prompt será exclusivo desta atividade.", className="aim-note"),
+                        details("Alterações no prompt", diff, opened=True), details("Prompt proposto completo", changes["instructions"])])
+    return content
+
+
+@callback(Output("aim-act-heading", "children"), Output("aim-act-workspace", "style"),
+          Output("aim-act-chat", "children"), Output("aim-act-config", "children"), Output("aim-act-files", "children"),
+          Output("aim-act-proposal", "data"), Output("aim-act-review", "style"), Output("aim-act-diff", "children"),
+          Output("aim-act-model", "value"),
+          Input("current-user", "data"), Input("aim-act-selection", "data"), Input("aim-act-refresh", "data"),
+          Input("aim-tab", "value"), Input("aim-refresh", "n_clicks"))
+def load_activity_maintenance(user, selection, _refresh, tab, _page_refresh):
+    hidden = {"display": "none"}
+    empty = (html.H2("Selecione uma atividade à esquerda"), hidden, [], [], [], None, hidden, [], "")
+    engine = activity_service()
+    if not engine.authorized(user):
+        return empty
+    if tab != "activities":
+        return (no_update,) * len(empty)
+    if not isinstance(selection, dict) or not selection.get("activity"):
+        return empty
+    try:
+        snapshot = engine.workspace(user, selection["routine"], selection["activity"])
+        activity = snapshot["activity"]
+        heading = [html.Div(activity["NM_ROUTINE"], className="aim-eyebrow"), html.H2(activity["NM_ACTIVITY"])]
+        chat = []
+        labels = {"APPLIED": "Alterações aplicadas", "CANCELLED": "Proposta descartada", "PENDING": "Aguardando revisão"}
+        for row in snapshot["history"]:
+            chat.append(html.Div([html.Small(local_stamp(row["TS_MESSAGE"])), html.Div(row["USER_MESSAGE"], className="aim-message-text")],
+                                 className="aim-activity-bubble aim-activity-bubble-user"))
+            chat.append(html.Div([html.Small("Assistente"), dcc.Markdown(row["ASSISTANT_MESSAGE"] or "Preparando resposta…", dangerously_allow_html=False),
+                                 html.Span(labels.get(row["REVIEW_STATUS"], "Pedido não concluído" if row["STATUS"] == "FAILED" else ""), className="aim-activity-review-status")],
+                                 className="aim-activity-bubble"))
+        if not chat:
+            chat = html.Div([html.H3("Como esta atividade deve funcionar?"), html.P("Conte o que deve mudar e envie exemplos dos inputs. Esta conversa fica salva para você nesta atividade.")], className="aim-activity-empty")
+        prompt = snapshot["prompt"]
+        config = [html.P(activity["DS_ACTIVITY"], className="aim-note"), html.Strong(activity_schedule_label(activity)),
+                  html.P("São Paulo · prazo da atividade", className="aim-note"),
+                  details("Prompt ativo" + (f" · v{prompt['VERSION']}" if prompt else ""), prompt["INSTRUCTIONS"] if prompt else "Sem prompt operacional configurado.")]
+        options = json.loads(activity["OPTIONS_JSON"])
+        if options.get("implementation_status") in ("mock", "pending_script"):
+            config.append(message("Esta atividade está em preparação. Alterar o prompt não implementa seu processamento de dados."))
+        files = [html.Div([html.Strong(item["FILENAME"]), html.Small(f"{item['SIZE_BYTES']:,} bytes · {item['EXTRACTION_NOTE']}"),
+                          html.Details([html.Summary("Ver texto extraído"), html.Pre(item["EXTRACTED_TEXT"], className="aim-raw")]),
+                          button("Remover exemplo", {"type": "aim-act-remove", "file": item["ID_FILE"]}, n_clicks=0)], className="aim-activity-file")
+                 for item in snapshot["examples"]] or html.P("Os arquivos enviados com seus pedidos ficam disponíveis nesta conversa.", className="aim-note")
+        pending = next((row for row in reversed(snapshot["history"]) if row["REVIEW_STATUS"] == "PENDING"), None)
+        if pending and pending["SNAPSHOT_HASH"] == snapshot["digest"]:
+            return heading, {}, chat, config, files, pending["ID_MESSAGE"], {}, maintenance_diff(json.loads(pending["PROPOSAL_JSON"]), snapshot), snapshot["model"]
+        if pending:
+            chat.append(message("A configuração mudou desde a proposta. Envie um novo pedido para revisar os valores atuais.", error=True))
+        return heading, {}, chat, config, files, None, hidden, [], snapshot["model"]
+    except (ValueError, PermissionError) as exc:
+        return (message(str(exc), error=True), *empty[1:])
+    except Exception:
+        logger.exception("Could not load activity maintenance conversation")
+        return (message("Não foi possível abrir esta conversa. Tente atualizar.", error=True), *empty[1:])
+
+
+@callback(Output("aim-act-upload-names", "children"), Input("aim-act-upload", "filename"))
+def maintenance_upload_names(names):
+    return "Selecionados para o próximo envio: " + ", ".join(names) if names else ""
+
+
+@callback(Output("aim-act-text", "value", allow_duplicate=True), Output("aim-act-upload", "contents", allow_duplicate=True),
+          Output("aim-act-upload", "filename", allow_duplicate=True), Output("aim-act-feedback", "children", allow_duplicate=True),
+          Input("aim-act-selection", "data"), Input("current-user", "data"), prevent_initial_call=True)
+def reset_maintenance_draft(_selection, _user):
+    return "", None, None, []
+
+
+@callback(Output("aim-act-refresh", "data"), Output("aim-act-feedback", "children"),
+          Output("aim-act-text", "value"), Output("aim-act-upload", "contents"), Output("aim-act-upload", "filename"),
+          Input("aim-act-send", "n_clicks"), Input("aim-act-apply", "n_clicks"), Input("aim-act-cancel", "n_clicks"),
+          Input({"type": "aim-act-remove", "file": DASH_ALL}, "n_clicks"),
+          State("current-user", "data"), State("aim-act-selection", "data"), State("aim-act-text", "value"),
+          State("aim-act-upload", "contents"), State("aim-act-upload", "filename"), State("aim-act-model", "value"),
+          State("aim-act-proposal", "data"), State("aim-act-refresh", "data"), prevent_initial_call=True,
+          running=[(Output("aim-act-send", "disabled"), True, False), (Output("aim-act-apply", "disabled"), True, False),
+                   (Output("aim-act-cancel", "disabled"), True, False), (Output("aim-act-text", "disabled"), True, False),
+                   (Output("aim-act-upload", "disabled"), True, False), (Output("aim-act-model", "disabled"), True, False),
+                   (Output("aim-act-busy", "style"), {}, {"display": "none"})])
+def maintenance_action(send, apply, cancel, removals, user, selection, text, contents, filenames, model, proposal_id, refresh):
+    trigger = ctx.triggered_id
+    if (isinstance(trigger, dict) and not any(removals or [])) or (not isinstance(trigger, dict) and not {"aim-act-send": send, "aim-act-apply": apply, "aim-act-cancel": cancel}.get(trigger)):
+        raise PreventUpdate
+    engine = activity_service()
+    try:
+        if not engine.authorized(user):
+            raise PermissionError("Ative um perfil master para configurar atividades.")
+        if not isinstance(selection, dict) or not selection.get("activity"):
+            raise ValueError("Selecione uma atividade antes de continuar.")
+        routine_id, activity_id = selection["routine"], selection["activity"]
+        if trigger == "aim-act-send":
+            engine.send(user, routine_id, activity_id, text, model=model, contents=contents, filenames=filenames)
+            return (refresh or 0) + 1, [], "", None, None
+        if isinstance(trigger, dict):
+            engine.remove_file(user, routine_id, activity_id, trigger["file"])
+            feedback = "Exemplo removido dos próximos pedidos."
+        else:
+            engine.review(user, routine_id, activity_id, proposal_id, apply=trigger == "aim-act-apply")
+            feedback = "Alterações aplicadas à atividade." if trigger == "aim-act-apply" else "Proposta descartada."
+        return (refresh or 0) + 1, message(feedback), no_update, no_update, no_update
+    except (ValueError, PermissionError) as exc:
+        return (refresh or 0) + 1, message(str(exc), error=True), no_update, no_update, no_update
+    except Exception:
+        logger.exception("Activity maintenance action failed")
+        return (refresh or 0) + 1, message("Não foi possível concluir o pedido. Verifique o modelo, a conexão e tente novamente.", error=True), no_update, no_update, no_update
 
 
 def usage_table(identity, rows, columns):

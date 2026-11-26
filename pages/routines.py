@@ -17,6 +17,7 @@ import plotly.graph_objects as go
 from services.openai_client import AIError
 from services.routine_tools import parse_import
 from services.routines import RoutineService
+from services import rf_trade_script
 
 
 register_page(__name__, path="/routines/workspace", name="Executar rotina")
@@ -407,7 +408,7 @@ def layout(routine=None, activity=None, **_query):
                          id="routine-activity-empty", className="routine-panel routine-activity-empty"),
                 html.Div(id="routine-activity-content", style={} if initial_activity else {"display": "none"}, children=[
                     html.Div(id="routine-workspace", className="routine-workspace routine-workspace-import" if initial_table_import else "routine-workspace", children=[
-                        html.Section(className="routine-panel routine-chat-panel", children=[
+                        html.Section(id="routine-chat-panel", className="routine-panel routine-chat-panel", children=[
                             html.H5("Importar run" if initial_quote_import else "Seu chat", id="routine-chat-heading"),
                             html.P(id="routine-chat-hint", className="routine-muted"),
                             html.Div(id="routine-chat", className="routine-chat", **{"aria-live": "polite"}),
@@ -439,6 +440,40 @@ def layout(routine=None, activity=None, **_query):
                             html.Button("Preparar revisão", id="routine-prepare", n_clicks=0,
                                         type="button", className="routine-primary"),
                             html.Div(id="routine-import-feedback", className="routine-feedback", role="status"),
+                        ]),
+                        html.Section(id="routine-rf-input-panel", className="routine-panel routine-rf-input-panel", style={"display": "none"}, children=[
+                            html.H5("Importar Excel"),
+                            html.Label("Data de referência"),
+                            dcc.DatePickerSingle(id="routine-rf-reference-date", display_format="DD/MM/YYYY"),
+                            html.Div(id="routine-rf-mode-panel", children=[
+                                html.P("Como este arquivo deve ser aplicado à data selecionada?"),
+                                dcc.RadioItems(id="routine-rf-import-mode", value=None, options=[
+                                    {"label": "Carga completa da data", "value": "FULL"},
+                                    {"label": "Adição parcial", "value": "ADD"},
+                                    {"label": "Edição parcial", "value": "EDIT"},
+                                ]),
+                                html.P(id="routine-rf-mode-help", className="routine-muted"),
+                            ]),
+                            dcc.Upload(id="routine-rf-upload", multiple=False, accept=".xlsx", className="routine-upload",
+                                       children=html.Div("Selecione ou arraste o Excel de entrada")),
+                            html.Div(id="routine-rf-upload-name", className="routine-muted"),
+                            html.P("A prévia mostrará as colunas aproveitadas e ignoradas. O mapeamento e a gravação estão em preparação.", className="routine-muted"),
+                            html.Button("Preparar revisão", disabled=True, type="button", className="routine-primary"),
+                        ]),
+                        html.Section(id="routine-trades-panel", className="routine-panel routine-trades-panel", style={"display": "none"}, children=[
+                            html.H5("Importar negócios RF"),
+                            html.P("Selecione o período dos negócios e execute a leitura dos arquivos CSV."),
+                            html.Div(className="routine-actions", children=[
+                                html.Div([html.Label("Data inicial"), dcc.DatePickerSingle(
+                                    id="routine-trades-start", display_format="DD/MM/YYYY")]),
+                                html.Div([html.Label("Data final"), dcc.DatePickerSingle(
+                                    id="routine-trades-end", display_format="DD/MM/YYYY")]),
+                            ]),
+                            html.P(id="routine-trades-readiness", className="routine-muted"),
+                            html.Button("Executar importação", id="routine-trades-run", n_clicks=0,
+                                        type="button", disabled=True, className="routine-primary"),
+                            dcc.Loading(html.Div(id="routine-trades-feedback", role="status")),
+                            html.Div(id="routine-trades-history"),
                         ]),
                     ]),
                     html.Section(id="routine-quote-summary-panel", className="routine-panel routine-quote-summary-panel",
@@ -583,18 +618,22 @@ def load_routine_view(routine_id, current_user, _view_key, selection):
     quote_import = engine.is_quote_import(routine_id, activity_id)
     table_import = engine.is_table_import(routine_id, activity_id)
     staged = engine._is_staged(routine)
+    scripted = routine['CONFIG_JSON'].get('presentation') == 'python_dataframe'
     debtors = routine["LAYOUT_KEY"] == "debtors"
     sources = ["Tabela manual"] if debtors else _json(routine.get("CONFIG_JSON")).get("sources", [])
     tools = {item["NM_TOOL"] for item in engine.load_routine_tools(routine_id, activity_id)}
     warnings = []
-    try:
-        engine.load_prompt(routine_id, activity_id)
-    except (LookupError, ValueError, AIError) as exc:
-        warnings.append(str(exc))
+    if not scripted:
+        try:
+            engine.load_prompt(routine_id, activity_id)
+        except (LookupError, ValueError, AIError) as exc:
+            warnings.append(str(exc))
     if staged:
         warnings.append('Em preparação · formato e destino dos dados a definir.')
     elif routine_id == "NTNF_RUN":
         warnings.append("A gravação NTN-F depende da curva DI Bloomberg e da convenção de composição configuradas no backend.")
+    elif scripted and not rf_trade_script.is_configured():
+        warnings.append('Em preparação · leitura CSV e gravação no SQLite a configurar.')
     hint = ("CSV, TSV e Excel com os nomes de colunas do contrato são lidos sem IA. "
             "Texto livre ou e-mail é interpretado pelo assistente. Revise o card antes de gravar.")
     if staged:
@@ -606,10 +645,13 @@ def load_routine_view(routine_id, current_user, _view_key, selection):
             hint += " Para NTN-F, informe SPREAD_QUOTE em pontos-base."
     else:
         hint += " Colunas: ID_CLIENT, NR_DAYS, NM_RESP_GWM, DESCR; FL_RESOLVED: 0 = resolvido, 1 = devedor."
+    workspace_class = 'routine-workspace routine-workspace-import' if table_import else 'routine-workspace'
+    if routine['CONFIG_JSON'].get('presentation') == 'excel_input':
+        workspace_class += ' routine-workspace-rf-excel'
     return (routine["NM_ROUTINE"], routine["DS_ACTIVITY"] or routine["DS_ROUTINE"], [{"label": source, "value": source} for source in sources],
             sources[0] if sources else None,
             hint, {"display": "inline-block"} if debtors and "debtor_report" in tools else {"display": "none"}, " · ".join(warnings),
-            "routine-workspace routine-workspace-import" if table_import else "routine-workspace",
+            workspace_class,
             {"display": "none"} if table_import or not tools.intersection({"save_quotes", "import_debtors"}) else {},
             {"display": "none"} if table_import or not tools.intersection({"query_quotes", "query_debtors"}) else {},
             routine['NM_ACTIVITY'] if staged else "Importar run" if quote_import else "Seu chat",
@@ -672,6 +714,8 @@ def load_routine_chat(routine_id, current_user, _refresh, _view_key, selection):
         history = engine.load_chat_history(routine_id, username, activity_id=activity_id)
         executions = engine.get_routine_executions(routine_id, username=username, activity_id=activity_id)
         activity = engine.load_activity(routine_id, activity_id)
+        if activity['CONFIG_JSON'].get('presentation') == 'python_dataframe':
+            return []
         if engine._is_staged(activity):
             return [_staged_import_preview(activity), *(_transcript(history, executions) if history or executions else [])]
         return _transcript(history, executions,
@@ -683,6 +727,86 @@ def load_routine_chat(routine_id, current_user, _refresh, _view_key, selection):
 @callback(Output("routine-upload-name", "children"), Input("routine-upload", "filename"))
 def show_routine_upload(filename):
     return filename or "Arquivos: CSV, TSV, XLSX, EML ou TXT. Limite: 10 MB."
+
+
+@callback(Output('routine-rf-input-panel', 'style'), Output('routine-trades-panel', 'style'),
+          Output('routine-chat-panel', 'style'), Output('routine-rf-mode-panel', 'style'),
+          Output('routine-trades-run', 'disabled'), Output('routine-trades-readiness', 'children'),
+          Input('routine-selected', 'data'), Input('routine-activity-selected', 'data'), Input('current-user', 'data'))
+def configure_rf_input(routine_id, selection, current_user):
+    hidden = {'display': 'none'}
+    activity_id = _selected_activity(routine_id, selection)
+    if not routine_id or not activity_id or not (current_user or {}).get('user'):
+        return hidden, hidden, {}, hidden, True, ''
+    activity = service().load_activity(routine_id, activity_id)
+    config = activity['CONFIG_JSON']
+    excel = config.get('presentation') == 'excel_input'
+    scripted = config.get('presentation') == 'python_dataframe'
+    ready = scripted and rf_trade_script.is_configured()
+    return ({} if excel else hidden, {} if scripted else hidden, hidden if scripted else {},
+            {} if excel and config.get('import_mode_required') else hidden, not ready,
+            'Leitura e gravação configuradas. O botão importa o período selecionado.' if ready else
+            'A execução será habilitada após a configuração da leitura e da gravação dos negócios.')
+
+
+@callback(Output('routine-rf-reference-date', 'date'), Output('routine-rf-import-mode', 'value'),
+          Output('routine-rf-upload', 'contents'), Output('routine-rf-upload', 'filename'),
+          Output('routine-trades-start', 'date'), Output('routine-trades-end', 'date'),
+          Input('routine-selected', 'data'), Input('routine-activity-selected', 'data'), Input('current-user', 'data'))
+def reset_rf_input(_routine_id, _selection, _current_user):
+    return None, None, None, None, None, None
+
+
+@callback(Output('routine-rf-upload-name', 'children'), Input('routine-rf-upload', 'filename'))
+def show_rf_upload(filename):
+    return filename or 'Nenhum Excel selecionado.'
+
+
+@callback(Output('routine-rf-mode-help', 'children'), Input('routine-rf-import-mode', 'value'))
+def explain_rf_import_mode(mode):
+    return {
+        'FULL': 'A proposta substituirá o conjunto da data selecionada. Registros ausentes serão mostrados como exclusões para confirmação.',
+        'ADD': 'A proposta adicionará registros novos. Chaves já existentes serão apresentadas como conflitos.',
+        'EDIT': 'A proposta alterará somente os registros existentes identificados no arquivo. Os demais serão preservados.',
+    }.get(mode, 'Escolha o tipo de carga. Essa escolha será exigida antes de preparar a revisão.')
+
+
+@callback(Output('routine-trades-feedback', 'children'), Output('routine-refresh', 'data', allow_duplicate=True),
+          Input('routine-trades-run', 'n_clicks'), Input('routine-selected', 'data'),
+          Input('routine-activity-selected', 'data'), Input('current-user', 'data'),
+          State('routine-trades-start', 'date'), State('routine-trades-end', 'date'), State('routine-refresh', 'data'),
+          prevent_initial_call=True)
+def run_rf_trades(clicks, routine_id, selection, current_user, start, end, refresh):
+    if ctx.triggered_id != 'routine-trades-run':
+        return '', no_update
+    if not clicks:
+        raise PreventUpdate
+    try:
+        result = service().run_rf_trade_import(_username(current_user), start, end, routine_id=routine_id,
+                                              activity_id=_require_activity(routine_id, selection))
+        if result['STATUS'] == 'FAILED':
+            return result.get('ERROR_MESSAGE') or 'A importação falhou.', (refresh or 0) + 1
+        count = result['RESULT_JSON']['rows_read']
+        message = f'Importação concluída: {count} negócios lidos.' if count else 'Nenhum negócio encontrado. Nenhum dado foi alterado.'
+        return message, (refresh or 0) + 1
+    except Exception as exc:
+        return _error(exc), no_update
+
+
+@callback(Output('routine-trades-history', 'children'), Input('routine-selected', 'data'),
+          Input('routine-activity-selected', 'data'), Input('current-user', 'data'),
+          Input('routine-refresh', 'data'), Input('routine-poll', 'n_intervals'))
+def rf_trades_history(routine_id, selection, current_user, _refresh, _interval):
+    activity_id = _selected_activity(routine_id, selection)
+    if routine_id != 'RF_TRADES' or not activity_id or not (current_user or {}).get('user'):
+        return []
+    executions = service().get_routine_executions(routine_id, username=_username(current_user), activity_id=activity_id)
+    return [html.H6('Execuções de hoje'), *[html.Div([
+        html.Strong(EXECUTION_LABELS.get(row['STATUS'], row['STATUS'])),
+        html.Span(' · ' + str(_json(row['INPUT_JSON']).get('data_inicio', '')) + ' a ' +
+                  str(_json(row['INPUT_JSON']).get('data_fim', ''))),
+        html.P(row.get('ERROR_MESSAGE') or json.dumps(_json(row.get('RESULT_JSON')), ensure_ascii=False)),
+    ], className='routine-review-card') for row in executions[-10:]]]
 
 
 @callback(Output("routine-import-text", "value"), Output("routine-upload", "contents"),

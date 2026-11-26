@@ -265,6 +265,9 @@ class RealSDKAuthenticationTests(unittest.TestCase):
             sent = []
 
             def send(client, request, **kwargs):
+                body = json.loads(request.content)
+                self.assertFalse(body["store"])
+                self.assertNotIn("metadata", body)
                 sent.append((str(request.url), request.headers["authorization"]))
                 if request.url.host == "gateway.example.test":
                     return httpx.Response(503, request=request, json={"error": {"message": "unavailable"}})

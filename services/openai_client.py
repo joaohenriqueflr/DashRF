@@ -74,8 +74,6 @@ def build_structured_request(*, prompt, payload, schema, schema_name):
         }},
         "max_completion_tokens": 4000,
         "store": False,
-        "metadata": {"feature": prompt.feature, "prompt_key": prompt.key,
-                     "prompt_id": str(prompt.id), "prompt_version": str(prompt.version)},
     }
 
 
@@ -347,8 +345,6 @@ class OpenAIService:
             "model": prompt.model.strip(),
             "messages": [{"role": "system", "content": prompt.instructions}, *_chat_messages(items)],
             "store": False, "max_completion_tokens": 4000,
-            "metadata": {"feature": prompt.feature, "prompt_key": prompt.key,
-                         "prompt_id": str(prompt.id), "prompt_version": str(prompt.version)},
         }
         if tools:
             request.update(tools=[{"type": "function", "function": {key: value for key, value in tool.items() if key != "type"}}

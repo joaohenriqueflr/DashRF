@@ -32,12 +32,14 @@ TABLES = {
         EXCLUDED_INSTRUMENT_TYPES_JSON TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(EXCLUDED_INSTRUMENT_TYPES_JSON) AND json_type(EXCLUDED_INSTRUMENT_TYPES_JSON)='array'),
         DEADLINE_TIME TEXT CHECK(DEADLINE_TIME IS NULL OR
             (length(DEADLINE_TIME)=5 AND DEADLINE_TIME GLOB '[0-2][0-9]:[0-5][0-9]' AND substr(DEADLINE_TIME,1,2)<'24')),
-        RECURRENCE TEXT NOT NULL DEFAULT 'MANUAL' CHECK(RECURRENCE IN ('DAILY','WEEKDAYS','MANUAL')),
+        RECURRENCE TEXT NOT NULL DEFAULT 'MANUAL' CHECK(RECURRENCE IN ('DAILY','WEEKDAYS','WEEKLY','MANUAL')),
+        WEEKDAY INTEGER CHECK(WEEKDAY IS NULL OR (typeof(WEEKDAY)='integer' AND WEEKDAY BETWEEN 0 AND 6)),
         COMPLETION_ACTION TEXT,
         OPTIONS_JSON TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(OPTIONS_JSON) AND json_type(OPTIONS_JSON)='object'),
         FL_ACTIVE INTEGER NOT NULL DEFAULT 1 CHECK(FL_ACTIVE IN (0,1)),
         DISPLAY_ORDER INTEGER NOT NULL DEFAULT 0,
-        UNIQUE(ID_ROUTINE,ID_ACTIVITY))""",
+        UNIQUE(ID_ROUTINE,ID_ACTIVITY),
+        CHECK(RECURRENCE!='WEEKLY' OR WEEKDAY IS NOT NULL))""",
     "UGM_ROUTINE_ACTIVITY_TOOLS": """(
         ID_ACTIVITY TEXT NOT NULL REFERENCES UGM_ROUTINE_ACTIVITIES(ID_ACTIVITY),
         NM_TOOL TEXT NOT NULL,
@@ -131,6 +133,23 @@ def _indexes(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_routine_chat_day ON UGM_ROUTINE_CHAT(ID_ROUTINE,USERNAME,DT_REF,ID_MESSAGE)")
 
 
+def _upgrade_weekly_schedule(conn):
+    """Extend the activity CHECK constraint, preserving rows and custom indexes."""
+    columns = [row[1] for row in conn.execute('PRAGMA table_info(UGM_ROUTINE_ACTIVITIES)')]
+    if 'WEEKDAY' in columns:
+        return False
+    definitions = [row[0] for row in conn.execute("""SELECT sql FROM sqlite_master
+        WHERE tbl_name='UGM_ROUTINE_ACTIVITIES' AND type IN ('index','trigger') AND sql IS NOT NULL""")]
+    conn.execute('CREATE TABLE NEW_UGM_ROUTINE_ACTIVITIES ' + TABLES['UGM_ROUTINE_ACTIVITIES'])
+    fields = ','.join('"' + name.replace('"', '""') + '"' for name in columns)
+    conn.execute(f'INSERT INTO NEW_UGM_ROUTINE_ACTIVITIES({fields}) SELECT {fields} FROM UGM_ROUTINE_ACTIVITIES')
+    conn.execute('DROP TABLE UGM_ROUTINE_ACTIVITIES')
+    conn.execute('ALTER TABLE NEW_UGM_ROUTINE_ACTIVITIES RENAME TO UGM_ROUTINE_ACTIVITIES')
+    for definition in definitions:
+        conn.execute(definition)
+    return True
+
+
 def _seed(conn):
     routines = [
         ('NTNB_RUN','Run NTN-B','Importação e revisão das runs XP de NTN-B.','Market Data','market_run'),
@@ -161,8 +180,9 @@ def _seed(conn):
             for tool in tools:
                 _insert(conn, 'UGM_ROUTINE_ACTIVITY_TOOLS', dict(ID_ACTIVITY=activity,NM_TOOL=tool,
                     REVIEW_POLICY='CONFIRM' if routine_tools.get_tool(tool).write else 'AUTO'))
-    from services.routine_catalog import install_import_catalog
+    from services.routine_catalog import install_import_catalog, install_rf_catalog
     install_import_catalog(conn)
+    install_rf_catalog(conn)
 
 
 def _migrate_current_schema(conn):
@@ -256,12 +276,16 @@ def ensure_routine_schema(database_path):
                 _migrate_current_schema(conn)
             for name,ddl in TABLES.items():
                 conn.execute(f'CREATE TABLE IF NOT EXISTS {name} {ddl}')
+            upgraded_weekly = _upgrade_weekly_schedule(conn)
             execution_columns = {row[1] for row in conn.execute('PRAGMA table_info(UGM_ROUTINE_EXECUTIONS)')}
             if 'ID_REPLACED_EXECUTION' not in execution_columns:
                 conn.execute('ALTER TABLE UGM_ROUTINE_EXECUTIONS ADD COLUMN ID_REPLACED_EXECUTION INTEGER REFERENCES UGM_ROUTINE_EXECUTIONS(ID_EXECUTION)')
             _indexes(conn)
             if not conn.execute('SELECT 1 FROM UGM_ROUTINES LIMIT 1').fetchone():
                 _seed(conn)
+            elif upgraded_weekly:
+                from services.routine_catalog import install_rf_catalog
+                install_rf_catalog(conn)
             if conn.execute('PRAGMA foreign_key_check').fetchone():
                 raise sqlite3.IntegrityError('Routine schema contains an invalid foreign key.')
     finally:

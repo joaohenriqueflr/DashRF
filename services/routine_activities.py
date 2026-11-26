@@ -11,6 +11,24 @@ def activity_filter(alias=""):
     return f"{alias + '.' if alias else ''}ID_ACTIVITY=?"
 
 
+def occurs_on(activity, day):
+    recurrence = activity['RECURRENCE']
+    if recurrence == 'WEEKDAYS':
+        return day.weekday() < 5
+    if recurrence == 'WEEKLY':
+        return day.weekday() == activity['WEEKDAY']
+    return True
+
+
+def validate_schedule(recurrence, weekday):
+    if recurrence not in ('DAILY', 'WEEKDAYS', 'WEEKLY', 'MANUAL'):
+        raise ValueError('Choose a valid recurrence.')
+    if weekday is not None and (type(weekday) is not int or not 0 <= weekday <= 6):
+        raise ValueError('Weekday must be an integer from 0 (Monday) to 6 (Sunday).')
+    if recurrence == 'WEEKLY' and weekday is None:
+        raise ValueError('A weekly activity requires a weekday.')
+
+
 class RoutineActivities:
     @staticmethod
     def _decode_activity(row):
@@ -62,7 +80,7 @@ class RoutineActivities:
 
     def configure_activity(self, routine_id, activity_id, name, *, prompt_key, tools,
                            description='', config=None, display_order=0, deadline=None,
-                           recurrence=None, completion_action=None):
+                           recurrence=None, completion_action=None, weekday=None):
         """Save one activity and its explicit tool list; expand common config to columns."""
         if any(not isinstance(value,str) or not value.strip() for value in (activity_id,name,prompt_key)):
             raise ValueError('Activity ID, name and prompt key are required.')
@@ -93,6 +111,10 @@ class RoutineActivities:
                 values['DEADLINE_TIME']=deadline
             if recurrence is not None or deadline is not None:
                 values['RECURRENCE']=recurrence or 'DAILY'
+            schedule = values.get('RECURRENCE', existing['RECURRENCE'] if existing else 'MANUAL')
+            schedule_day = weekday if weekday is not None else existing['WEEKDAY'] if existing else None
+            validate_schedule(schedule, schedule_day)
+            values['WEEKDAY'] = schedule_day if schedule == 'WEEKLY' else None
             fields=','.join(values)
             updates=','.join(f'{key}=excluded.{key}' for key in values if key not in ('ID_ACTIVITY','ID_ROUTINE'))
             conn.execute(f"INSERT INTO UGM_ROUTINE_ACTIVITIES({fields}) VALUES({','.join('?' for _ in values)}) ON CONFLICT(ID_ACTIVITY) DO UPDATE SET {updates}",tuple(values.values()))
@@ -106,8 +128,9 @@ class RoutineActivities:
         return self.load_activity(routine_id,activity_id)
 
     def configure_activity_schedule(self, routine_id, activity_id, *, deadline=None,
-                                    recurrence='MANUAL', completion_action=None):
+                                    recurrence='MANUAL', completion_action=None, weekday=None):
         """Edit the one optional schedule directly on its activity."""
+        validate_schedule(recurrence, weekday)
         if deadline is not None:
             parsed=time.fromisoformat(deadline)
             if parsed.tzinfo:
@@ -119,5 +142,5 @@ class RoutineActivities:
                     'SELECT 1 FROM UGM_ROUTINE_ACTIVITY_TOOLS WHERE ID_ACTIVITY=? AND NM_TOOL=? AND FL_ACTIVE=1',
                     (activity_id,completion_action)).fetchone():
                 raise ValueError('The completion action must be enabled for this activity.')
-            conn.execute("""UPDATE UGM_ROUTINE_ACTIVITIES SET DEADLINE_TIME=?,RECURRENCE=?,COMPLETION_ACTION=?
-                WHERE ID_ACTIVITY=?""",(deadline,recurrence,completion_action,activity_id))
+            conn.execute("""UPDATE UGM_ROUTINE_ACTIVITIES SET DEADLINE_TIME=?,RECURRENCE=?,WEEKDAY=?,COMPLETION_ACTION=?
+                WHERE ID_ACTIVITY=?""",(deadline,recurrence,weekday if recurrence=='WEEKLY' else None,completion_action,activity_id))

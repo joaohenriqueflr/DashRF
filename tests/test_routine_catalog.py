@@ -158,7 +158,8 @@ class RoutineCatalogUITests(unittest.TestCase):
         response = self.client.post('/_dash-update-component', json={
             'output': key, 'outputs': serialized if isinstance(spec['output'], list) else serialized[0],
             'inputs': [item(entry) for entry in spec['inputs']], 'state': [item(entry) for entry in spec['state']],
-            'changedPropIds': ['routine-send.n_clicks'] if fragment == 'routine-chat-feedback.children' else ['routine-selected.data']})
+            'changedPropIds': ['routine-send.n_clicks'] if fragment == 'routine-chat-feedback.children' else
+                              ['routine-trades-run.n_clicks'] if fragment == 'routine-trades-feedback.children' else ['routine-selected.data']})
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
         return response.json['response']
 
@@ -192,3 +193,42 @@ class RoutineCatalogUITests(unittest.TestCase):
         self.assertEqual(self.engine.get_routine_executions('BANK_RUN'), [])
         self.assertEqual(self.client.get('/_dash-layout').status_code, 200)
         self.assertEqual(self.client.get('/_dash-dependencies').status_code, 200)
+
+    def test_rf_controls_have_dedicated_dates_and_no_default_import_mode(self):
+        layout = self.client.get('/_dash-layout').json
+        components = {}
+        def visit(value):
+            if isinstance(value, dict):
+                component_id = value.get('props', {}).get('id')
+                if isinstance(component_id, str):
+                    components[component_id] = value
+                for child in value.values():
+                    visit(child)
+            elif isinstance(value, list):
+                for child in value:
+                    visit(child)
+        visit(layout)
+        for component_id in ('routine-trades-start', 'routine-trades-end', 'routine-rf-reference-date'):
+            self.assertEqual(components[component_id]['type'], 'DatePickerSingle')
+        self.assertTrue(components['routine-trades-run']['props']['disabled'])
+        self.assertIsNone(components['routine-rf-import-mode']['props']['value'])
+
+    def test_rf_views_select_excel_modes_or_python_controls_without_chat(self):
+        view = self.dispatch('routine-trades-panel.style', 'RF_TRADES', 'RF_TRADES:INPUT')
+        self.assertEqual(view['routine-trades-panel']['style'], {})
+        self.assertEqual(view['routine-chat-panel']['style'], {'display': 'none'})
+        self.assertTrue(view['routine-trades-run']['disabled'])
+        for routine_id in ('RF_POSITIONS', 'RF_CASHFLOWS', 'RF_SECURITY_MASTER'):
+            view = self.dispatch('routine-trades-panel.style', routine_id, routine_id + ':INPUT')
+            self.assertEqual(view['routine-rf-input-panel']['style'], {})
+            self.assertEqual(view['routine-trades-panel']['style'], {'display': 'none'})
+            self.assertEqual(view['routine-rf-mode-panel']['style'],
+                             {'display': 'none'} if routine_id == 'RF_SECURITY_MASTER' else {})
+
+    def test_trade_button_validates_dates_in_backend_even_when_forged(self):
+        view = self.dispatch('routine-trades-feedback.children', 'RF_TRADES', 'RF_TRADES:INPUT', **{
+            'routine-trades-run.n_clicks': 1, 'routine-trades-start.date': '2026-11-17',
+            'routine-trades-end.date': '2026-11-16',
+        })
+        self.assertIn('data inicial', view['routine-trades-feedback']['children'])
+        self.assertEqual(self.engine.get_routine_executions('RF_TRADES'), [])

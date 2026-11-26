@@ -4,6 +4,40 @@ Open **UGM → AI Maintenance** at `/ai-maintenance` with an active master profi
 The page rechecks the profile's key ID, user name, active flag and master role in
 `USER_KEYS` before returning data, exporting records or activating a prompt.
 
+- **Configurar atividades:** select a routine and an existing activity in the left
+  menus, describe the desired behavior, inputs and expected result, and attach
+  examples. The assistant asks questions or proposes changes to the name,
+  description, prompt or schedule. Review the current/proposed values and prompt
+  diff, then choose **Aplicar alterações** or **Descartar proposta**. Sending a new
+  message supersedes the previous pending proposal. No activity creation is exposed.
+  Deletion deactivates the activity, cancels operational proposals awaiting review,
+  and retains its execution/chat history. Edits are blocked during an execution.
+  Schedule frequencies are daily, Monday–Friday, weekly with a weekday, and manual;
+  deadlines use São Paulo time. These are the existing operational deadlines, not
+  an automatic background executor. Prompt edits cannot implement a staged parser,
+  change tools/permissions, or enable a mock workflow.
+  Conversations and reference examples persist per master key and activity, across
+  days, separately from operational routine chats. The latest 60 interactions are
+  displayed; the model receives up to 20 recent interactions within 60,000 characters,
+  the current configuration/prompt and all active example extracts. The assistant's
+  model defaults to its configured prompt or the selected activity's model; the
+  model field can override it per request. The versioned assistant instructions are
+  available in the prompt catalog under `activity_maintenance/configure_activity`
+  after the first request. The existing `OpenAIService.extract` transport supplies
+  normal request auditing and usage accounting; the SDK connection module is unchanged.
+  Supported examples: TXT, CSV, TSV, JSON, MD, HTML, EML (headers and plain/HTML body),
+  and XLSX (arbitrary headers and several sheets, using existing openpyxl dependency).
+  Email attachments must be uploaded separately; export Outlook MSG as EML. Send up
+  to 5 files per message, at most 10 MB each, with 10 active examples / 25 MB / 100,000
+  extracted characters per conversation. Individual extracts stop at 30,000 characters;
+  XLSX samples at most 10 sheets × 201 rows × 60 columns, including headers. Extraction
+  limits and the actual text sent are visible beside each file. Files are deduplicated
+  by content; removing a reference excludes it from future requests and cancels pending
+  maintenance proposals. Historical request audits retain their original input.
+  Applying changes rechecks the master identity, proposal owner and exact activity,
+  prompt, tool and example snapshot inside one SQLite transaction. Conflicts require
+  a fresh proposal. Prompt edits fork an activity-specific version so shared prompts
+  used by other activities are preserved; previous versions retain their provenance.
 - **Usage:** daily and month-to-date totals, input/output tokens, an hourly or daily
   chart, and breakdowns by user, routine/feature, model and user × routine/feature.
   Columns fit the available table width, with wrapped labels and values. Selecting
@@ -40,18 +74,23 @@ and displays as **—**; reported zero remains zero. Historical aggregates contr
 known tokens without increasing the number of individual model calls. Unknown
 historical model and prompt provenance are never assigned to the current prompt.
 
-Browsing uses read-only SQLite connections and does not initialize or migrate the
-operational tables. CSV export includes the entire filtered result and all original
+The original investigation tabs use read-only SQLite connections and do not initialize
+or migrate operational tables. The configuration tab lazily adds only
+`UGM_ACTIVITY_MAINTENANCE_CHAT` and `UGM_ACTIVITY_MAINTENANCE_FILES` after master
+authorization; original files and extracted text stay in SQLite. CSV export includes the entire filtered result and all original
 columns, beyond the currently loaded grid page. Text cells that could be interpreted
 as spreadsheet formulas are escaped.
 
 Implementation: `pages/ai_maintenance.py`, `assets/ai_maintenance.css`,
-`services/ai_maintenance.py`, and the optional concurrency/actor arguments on
-`PromptStore.save_version`. No additional dependencies or AI calls are needed.
+`services/ai_maintenance.py`, `services/activity_maintenance.py`,
+`services/maintenance_inputs.py`, and the optional concurrency/actor arguments on
+`PromptStore.save_version`. Investigation tabs make no AI calls. Configuration chat
+uses the existing audited structured-output interface and existing dependencies.
 
 Run in the application's Python environment:
 
 ```sh
 python -m unittest discover -s tests -p test_ai_maintenance.py -v
+python -m unittest discover -s tests -p test_activity_maintenance.py -v
 python -m unittest discover -s tests -v
 ```
