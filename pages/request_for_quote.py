@@ -7,12 +7,13 @@ from dataclasses import dataclass
 import re
 import sqlite3
 from uuid import uuid4
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from dash import (
     ALL,
     MATCH,
+    Patch,
     ClientsideFunction,
     Input,
     Output,
@@ -29,11 +30,20 @@ from dash.exceptions import PreventUpdate
 import dash_ag_grid as dag
 import dash_bootstrap_components as dbc
 import dash_mantine_components as dmc
+from dash_iconify import DashIconify
 
 from services.openai_client import AIConfigurationError, AIError, OpenAIService
 from services.ai_audit import AIRequestLog
 from services.prompts import PromptStore
-from services.access import current_profile
+from services.rfq_prompt_keys import migrate_rfq_prompt_keys, rfq_fill_prompt_key
+from services.access import current_profile, has_gwm_access
+from services.derivatives_execution import callbacks as execution_callbacks
+from services.derivatives_execution.layout import layout as derivative_execution_layout
+from services.derivatives_execution.repository import ensure_schema as ensure_execution_schema
+from services.derivatives_prototype import layout as derivatives_prototype_layout, show_grid as show_derivatives_grid
+from services.derivatives_quotes import configured_makers, display_quotes, response_entries
+from services.rfq_metrics import LOCAL_TZ, overview_metrics
+from services.derivatives_strategy import ensure_derivative_rfq_columns
 
 register_page(__name__, path="/rfq", name="UGM Request for Quote")
 
@@ -43,6 +53,11 @@ logger = logging.getLogger(__name__)
 RFQ_AI_MAX_CHARS = 200
 FIXED_INCOME_QUOTE_TYPE = "Mkt Color"
 MULTI_TRADE_ASSETS = ("sovereign", "corporate")
+RFQ_CLASSES = {
+    "sovereign": "Sovereign Bond",
+    "corporate": "Corporate Bond",
+    "derivatives": "Derivatives",
+}
 
 
 RFQ_FIELDS = {
@@ -332,7 +347,7 @@ def _parse_response(payload):
     return []
 
 
-def _normalize_response_entries(entries):
+def _normalize_response_entries(entries, *, derivatives=False):
     normalized = []
     changed = False
     for entry in entries:
@@ -346,6 +361,8 @@ def _normalize_response_entries(entries):
             "broker name": broker_name,
             "broker_response": broker_response,
         }
+        if derivatives and isinstance(entry.get("derivative_quote"), dict):
+            normalized_entry.update(derivative_quote=entry["derivative_quote"], quote_revision=entry.get("quote_revision"))
         normalized_timestamp = _normalize_iso_minute_timestamp(entry.get("timestamp"))
         if normalized_timestamp:
             normalized_entry["timestamp"] = normalized_timestamp
@@ -389,14 +406,14 @@ def ensure_rfq_schema():
                 conn.execute("UPDATE RFQ SET FL_ACTIVE = 1 WHERE FL_ACTIVE IS NULL")
                 rows = conn.execute(
                     """
-                    SELECT RFQ_ID, STR_RESPONSE
+                    SELECT RFQ_ID, STR_RESPONSE, CLASS
                     FROM RFQ
                     WHERE STR_RESPONSE IS NOT NULL AND STR_RESPONSE <> ''
                     """
                 ).fetchall()
-                for rfq_id, payload in rows:
+                for rfq_id, payload, asset_class in rows:
                     normalized_payload, changed = _normalize_response_entries(
-                        _parse_response(payload)
+                        _parse_response(payload), derivatives=asset_class == "Derivatives"
                     )
                     if changed:
                         conn.execute(
@@ -498,7 +515,10 @@ def ensure_rfq_schema():
 
 
 ensure_rfq_schema()
+ensure_derivative_rfq_columns(DATABASE_PATH)
+ensure_execution_schema(DATABASE_PATH)
 PromptStore(DATABASE_PATH).ensure_schema()
+migrate_rfq_prompt_keys(DATABASE_PATH)
 AIRequestLog(DATABASE_PATH).ensure_schema()
 
 
@@ -506,6 +526,8 @@ AIRequestLog(DATABASE_PATH).ensure_schema()
 def load_counterparties(trade_type):
     try:
         with closing(sqlite3.connect(DATABASE_PATH)) as conn, conn:
+            if trade_type == "Derivative":
+                return sorted(configured_makers(conn), key=str.casefold)
             rows = conn.execute(
                 """
                 SELECT NM_COUNTERPARTY
@@ -1063,7 +1085,7 @@ def extract_rfq(asset_class, text, username, *, service=None, sovereign_assets=N
     if len(text.encode("utf-16-le", errors="surrogatepass")) // 2 > RFQ_AI_MAX_CHARS:
         raise AIError(f"Keep the RFQ description within {RFQ_AI_MAX_CHARS} characters.")
     contract = rfq_json_contract(asset_class, username, sovereign_assets=sovereign_assets, corporate_options=corporate_options)
-    prompt = PromptStore(DATABASE_PATH).get_active("rfq", f"fill_{asset_class}")
+    prompt = PromptStore(DATABASE_PATH).get_active("rfq", rfq_fill_prompt_key(asset_class))
     payload = {"request_text": text.strip(), "requester_username": username, "form_contract": contract}
     result = (service or OpenAIService(database_path=DATABASE_PATH)).extract(
         prompt=prompt, schema=contract["output_schema"], schema_name=f"rfq_{asset_class}", payload=payload,
@@ -1664,6 +1686,7 @@ def rfq_add_trade_button(asset_class):
 
 
 layout = dbc.Container(
+    id="rfq-page",
     fluid=True,
     className="page-container rfq-page",
     children=[
@@ -1672,16 +1695,17 @@ layout = dbc.Container(
         dcc.Store(id="rfq-corporate-options", data=[]),
         dcc.Store(id="rfq-grid-copy-result"),
         dcc.Store(id="rfq-live-snapshot"),
+        dcc.Store(id="rfq-metrics-summary"),
         dcc.Interval(id="rfq-live-interval", interval=2000, disabled=True),
-        html.Div(
-            className="rfq-hero",
-            children=[
-                html.H3("UGM Request For Quote (RFQ)", className="rfq-hero-title"),
-                html.Div(
-                    "Create RFQs and capture broker quotes for sovereign bonds, corporate bonds, and derivatives",
-                    className="rfq-hero-subtitle",
+        html.Header(
+            [
+                html.H1("Request for Quote", id="rfq-hero-title", className="rfq-hero-title"),
+                html.P(
+                    "Create requests for quote, track broker responses, and review past RFQs by asset class.",
+                    className="rfq-hero-description",
                 ),
             ],
+            className="rfq-hero",
         ),
         html.Div(
             "Sign in using the account bubble to view RFQs.",
@@ -1693,43 +1717,56 @@ layout = dbc.Container(
             id="rfq-auth-content",
             style={"display": "none"},
             children=[
+        html.Div(dmc.Switch(id="rfq-active-switch", checked=True), hidden=True),
         html.Div(
-            className="rfq-tabs-card",
+            className="rfq-overview-bar",
             children=[
-                dcc.Tabs(
+                dmc.SegmentedControl(
                     id="rfq-tabs",
                     value="sovereign",
-                    parent_className="rfq-tabs",
-                    className="rfq-tabs-container",
-                    children=[
-                        dcc.Tab(
-                            label="Sovereign Bonds",
-                            value="sovereign",
-                            className="rfq-tab",
-                            selected_className="rfq-tab rfq-tab-active",
-                        ),
-                        dcc.Tab(
-                            label="Corporate Bonds",
-                            value="corporate",
-                            className="rfq-tab",
-                            selected_className="rfq-tab rfq-tab-active",
-                        ),
-                        dcc.Tab(
-                            label="Derivatives",
-                            value="derivatives",
-                            className="rfq-tab",
-                            selected_className="rfq-tab rfq-tab-active",
-                        ),
+                    data=[
+                        {
+                            "value": value,
+                            "label": html.Span([DashIconify(icon=icon, width=15), label], className="rfq-class-content"),
+                        }
+                        for value, label, icon in (
+                            ("sovereign", "Sovereign Bonds", "tabler:building-bank"),
+                            ("corporate", "Corporate Bonds", "tabler:buildings"),
+                            ("derivatives", "Derivatives", "tabler:chart-bar-popular"),
+                        )
                     ],
+                    fullWidth=True,
+                    withItemsBorders=False,
+                    transitionDuration=0,
+                    className="rfq-class-selector",
+                    classNames={
+                        "control": "rfq-class-option",
+                        "label": "rfq-class-label",
+                        "indicator": "rfq-class-indicator",
+                    },
+                    **{"aria-label": "Asset class"},
                 ),
-                html.Button(
-                    className="rfq-create",
-                    id="rfq-create-btn",
+                html.Section(
+                    id="rfq-metrics", className="rfq-metrics", **{"aria-label": "RFQ metrics"},
+                ),
+                html.Div(
+                    className="rfq-overview-actions",
                     children=[
-                        html.Span("+", className="rfq-create-icon"),
-                        html.Span("Create Sovereign RFQ"),
+                        html.Button(
+                            [DashIconify(icon="tabler:history", width=15), "Activity"],
+                            id="rfq-activity-btn",
+                            className="rfq-activity",
+                            title="Toggle historical RFQs",
+                            type="button",
+                            **{"aria-controls": "rfq-grid", "aria-pressed": False},
+                        ),
+                        html.Button(
+                            [DashIconify(icon="tabler:plus", width=15), "New RFQ"],
+                            id="rfq-create-btn",
+                            className="rfq-create",
+                            type="button",
+                        ),
                     ],
-                    type="button",
                 ),
             ],
         ),
@@ -2036,16 +2073,11 @@ layout = dbc.Container(
                 html.Div(
                     className="rfq-grid-toolbar",
                     children=[
+                        derivatives_prototype_layout,
+                        derivative_execution_layout(),
                         html.Div(
                             className="rfq-grid-toolbar-controls",
                             children=[
-                                dmc.Switch(
-                                    id="rfq-active-switch",
-                                    className="rfq-active-switch",
-                                    label="Show Active RFQs",
-                                    checked=True,
-                                    size="md",
-                                ),
                                 html.Button(
                                     "Copy Grid",
                                     id="rfq-copy-grid-btn",
@@ -2114,6 +2146,20 @@ def toggle_rfq_auth_content(current_user):
                if current_user else "Sign in using the account bubble to view RFQs.")
     return {"display": "none"}, message, {"display": "block"}, True
 
+
+clientside_callback(
+    """
+    function (clicks, showActive) {
+        if (!clicks) return window.dash_clientside.no_update;
+        return [!showActive, showActive];
+    }
+    """,
+    Output("rfq-active-switch", "checked"),
+    Output("rfq-activity-btn", "aria-pressed"),
+    Input("rfq-activity-btn", "n_clicks"),
+    State("rfq-active-switch", "checked"),
+    prevent_initial_call=True,
+)
 
 def register_rfq_ai_callback(asset_class):
     direct_fields = {} if asset_class in MULTI_TRADE_ASSETS else {
@@ -2281,7 +2327,7 @@ def toggle_rfq_form(
     # Only a successful submission changes rfq-refresh; validation errors
     # leave the modal open with the user's inputs intact.
     if ctx.triggered_id == "rfq-create-btn" and current_user and current_user.get("user"):
-        return tuple(active_tab == tab for tab in ("sovereign", "corporate", "derivatives"))
+        return tuple(active_tab == tab for tab in ("sovereign", "corporate")) + (False,)
     return False, False, False
 
 
@@ -2423,48 +2469,154 @@ def manage_rfq_trade_blocks(asset_class, _add, _remove, opened, assets, ai_resul
 
 @callback(
     Output("rfq-grid", "rowData"),
-    Output("rfq-create-btn", "children"),
     Output("rfq-grid", "columnDefs"),
     Input("rfq-tabs", "value"),
     Input("rfq-refresh", "data"),
     Input("rfq-active-switch", "checked"),
     Input("current-user", "data"),
+    Input("dp-makers", "value"),
+    Input("dp-saved-records", "data"),
+    Input("ex-grid-statuses", "data"),
+    State("rfq-grid", "rowData"),
 )
-def switch_rfq_tab(active_tab, _refresh, show_active, current_user=None):
-    return load_rfq_grid_view(active_tab, show_active, current_user)
+def switch_rfq_tab(active_tab, _refresh, show_active, current_user=None, selected_makers=None, saved_records=None, execution_statuses=None, current_rows=None):
+    if ctx.triggered_id == "ex-grid-statuses" and active_tab != "derivatives":
+        raise PreventUpdate
+    rows, columns = load_rfq_grid_view(active_tab, show_active, current_user, saved_records, selected_makers, execution_statuses=execution_statuses)
+    if active_tab == "derivatives" and ctx.triggered_id == "ex-grid-statuses" and current_rows is not None:
+        if [r["rfq_id"] for r in rows] == [r["rfq_id"] for r in current_rows]:
+            patch = Patch()
+            changed = False
+            for i, row in enumerate(rows):
+                for key, value in row.items():
+                    if current_rows[i].get(key) != value:
+                        patch[i][key] = value
+                        changed = True
+            return patch if changed else no_update, no_update
+    return rows, columns
 
 
-def load_rfq_grid_view(active_tab, show_active, current_user=None):
+@callback(Output("dp-makers", "options"), Output("dp-makers", "value"),
+          Input("rfq-tabs", "value"), Input("current-user", "data"), Input("rfq-refresh", "data"),
+          State("dp-makers", "options"), State("dp-makers", "value"))
+def refresh_derivative_makers(tab, user, _refresh, old_options, selection):
+    if tab != "derivatives":
+        raise PreventUpdate
+    options = load_counterparties("Derivative") if current_profile(user, DATABASE_PATH) else []
+    if options == old_options:
+        raise PreventUpdate
+    selected = set(selection or []) | (set(options) - set(old_options or []))
+    return options, [maker for maker in options if maker in selected]
+
+
+def load_rfq_grid_view(active_tab, show_active, current_user=None, saved_records=None, selected_makers=None, execution_statuses=None):
     """Use the same authenticated view for local actions and live updates."""
     profile = current_profile(current_user, DATABASE_PATH)
     if not profile:
-        return [], [html.Span("+", className="rfq-create-icon"), html.Span("Create RFQ")], build_rfq_columns([])
-    class_map = {
-        "sovereign": ("Sovereign Bond", "Sovereign Bond"),
-        "corporate": ("Corporate Bond", "Corporate Bond"),
-        "derivatives": ("Derivatives", "Derivative"),
-    }
-    rfq_class, counterparty_class = class_map.get(
-        active_tab, ("Sovereign Bond", "Sovereign Bond")
-    )
-    counterparties = load_counterparties(counterparty_class)
-    best_only = str(profile.get("role", "")).lower() == "gwm" and active_tab in MULTI_TRADE_ASSETS
+        return [], build_rfq_columns([])
+    if active_tab == "derivatives":
+        # Only configured derivative counterparties can be displayed as quote columns.
+        makers = load_counterparties("Derivative")
+        if selected_makers is not None:
+            selected = set(selected_makers)
+            makers = [maker for maker in makers if maker in selected]
+        rows, columns = show_derivatives_grid(saved_records or [], bool(show_active), makers, profile, execution_statuses)
+        return rows, columns
+    rfq_class = RFQ_CLASSES.get(active_tab, RFQ_CLASSES["sovereign"])
+    counterparties = load_counterparties(rfq_class)
+    best_only = has_gwm_access(profile.get("role")) and active_tab in MULTI_TRADE_ASSETS
     rows = load_rfq_rows(rfq_class, counterparties, show_active=bool(show_active), best_only=best_only)
-    if active_tab == "corporate":
-        label = "Create Corporate RFQ"
-    elif active_tab == "derivatives":
-        label = "Create Derivatives RFQ"
-    else:
-        label = "Create Sovereign RFQ"
     columns = build_rfq_columns(
         counterparties, best_only=best_only,
-        mkt_color_only=str(profile.get("role", "")).lower() == "gwm",
+        mkt_color_only=has_gwm_access(profile.get("role")),
     )
     if not show_active:
         for col in columns:
             if col.get("field", "").startswith("cp_"):
                 col["editable"] = False
-    return rows, [html.Span("+", className="rfq-create-icon"), html.Span(label)], columns
+    return rows, columns
+
+
+def load_rfq_metrics(tab, now):
+    # An offset-aware timestamp can fall on a different calendar date in São Paulo.
+    cutoff = (now.date() - timedelta(days=1)).isoformat()
+    with closing(sqlite3.connect(DATABASE_PATH)) as conn:
+        rows = conn.execute(
+            """
+            SELECT FL_ACTIVE, DT_INPUT, STR_RESPONSE
+            FROM RFQ
+            WHERE CLASS = ? AND (? = 0 OR TYPE = 'Mkt Color')
+              AND (FL_ACTIVE = 1 OR DT_INPUT >= ?)
+            """,
+            (RFQ_CLASSES[tab], tab == "derivatives", cutoff),
+        ).fetchall()
+
+    records = []
+    for active, created, payload in rows:
+        if tab == "derivatives":
+            quotes = display_quotes(response_entries(payload))
+        else:
+            quotes = {}
+            for index, entry in enumerate(_parse_response(payload)):
+                broker = entry.get("broker name")
+                value = entry.get("broker_response")
+                if broker and str(broker).strip() and value is not None and str(value).strip() not in ("", "--"):
+                    quotes[index] = {"value": value, "received_at": entry.get("timestamp")}
+        records.append({"closed": not active, "created_at": created, "quotes": quotes})
+    return overview_metrics(records, now)
+
+
+@callback(
+    Output("rfq-metrics", "children"),
+    Output("rfq-metrics-summary", "data"),
+    Input("rfq-tabs", "value"),
+    Input("current-user", "data"),
+    Input("rfq-refresh", "data"),
+    Input("dp-create-status", "children"),
+    Input("dp-quote-revision", "data"),
+    Input("rfq-live-interval", "n_intervals"),
+    State("rfq-metrics-summary", "data"),
+)
+def refresh_rfq_metrics(tab, user, _refresh, _derivative_created, _quote_revision, _tick, previous):
+    if tab not in RFQ_CLASSES or not current_profile(user, DATABASE_PATH):
+        return [], None
+    try:
+        metrics = load_rfq_metrics(tab, datetime.now(LOCAL_TZ))
+    except sqlite3.Error:
+        logger.exception("Could not load RFQ metrics")
+        return [], None
+    if metrics == previous:
+        raise PreventUpdate
+
+    seconds = metrics["avg_quote_seconds"]
+    average = "—"
+    if seconds is not None:
+        minutes, seconds = divmod(round(seconds), 60)
+        average = f"{minutes}m {seconds:02d}s" if minutes else f"{seconds}s"
+
+    stats = [
+        ("tabler:inbox", "Active RFQs", metrics["active"], "Open RFQs for this asset class."),
+        ("tabler:calendar-event", "Today's RFQs", metrics["daily"], "RFQs created today in São Paulo time."),
+        ("tabler:stopwatch", "Avg. Quote Time", average, "Average time to the first timed quote for RFQs created today."),
+        ("tabler:alert-circle", "Pending Attention", metrics["pending"], "Open RFQs without a quote."),
+    ]
+    cards = [
+        html.Div(
+            [
+                html.Span(label, className="rfq-metric-label"),
+                html.Strong(value, className="rfq-metric-value"),
+                html.Span(
+                    DashIconify(icon=icon, width=15),
+                    className="rfq-metric-icon",
+                    **{"aria-hidden": "true"},
+                ),
+            ],
+            className="rfq-metric",
+            title=hint,
+        )
+        for icon, label, value, hint in stats
+    ]
+    return cards, metrics
 
 
 @callback(
@@ -2480,7 +2632,9 @@ def load_rfq_grid_view(active_tab, show_active, current_user=None):
     prevent_initial_call=True,
 )
 def poll_rfq_grid(tick, active_tab, show_active, current_user, refresh, current_rows, current_columns, edit_event):
-    rows, _, columns = load_rfq_grid_view(active_tab, show_active, current_user)
+    if active_tab == "derivatives":
+        raise PreventUpdate
+    rows, columns = load_rfq_grid_view(active_tab, show_active, current_user)
     if rows == current_rows and columns == current_columns:
         raise PreventUpdate
     return {
@@ -2861,7 +3015,7 @@ def append_broker_response(event, show_active, refresh_value, current_user=None)
                 'SELECT STR_RESPONSE, CLASS FROM RFQ WHERE RFQ_ID = ?',
                 (rfq_id,),
             ).fetchone()
-            if row and row["CLASS"] in ("Sovereign Bond", "Corporate Bond") and str(profile.get("role", "")).lower() == "gwm":
+            if row and row["CLASS"] in ("Sovereign Bond", "Corporate Bond") and has_gwm_access(profile.get("role")):
                 raise PreventUpdate
             existing, responses_changed = _normalize_response_entries(
                 _parse_response(row["STR_RESPONSE"] if row else None)
@@ -2954,7 +3108,7 @@ def handle_rfq_action(event, show_active, current_user, refresh_value):
     profile = current_profile(current_user, DATABASE_PATH)
     if rfq_id is None or not profile:
         raise PreventUpdate
-    mkt_color_only = str(profile.get("role", "")).lower() == "gwm"
+    mkt_color_only = has_gwm_access(profile.get("role"))
     dt_closed = datetime.now().isoformat(timespec="minutes")
     try:
         with closing(sqlite3.connect(DATABASE_PATH)) as conn, conn:

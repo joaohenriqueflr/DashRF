@@ -19,7 +19,7 @@ class AIRequestLog:
                 LOG_ID INTEGER PRIMARY KEY AUTOINCREMENT,
                 FEATURE TEXT NOT NULL, FORM_TYPE TEXT NOT NULL, USERNAME TEXT NOT NULL,
                 PROMPT_TEXT TEXT NOT NULL, FULL_PROMPT TEXT, DT_STARTED TEXT NOT NULL,
-                DT_FINISHED TEXT, PROMPT_ID INTEGER, PROMPT_VERSION INTEGER,
+                DT_FINISHED TEXT, PROMPT_ID INTEGER, PROMPT_NAME TEXT, PROMPT_VERSION INTEGER,
                 MODEL TEXT, MODEL_OUTPUT TEXT,
                 INPUT_TOKENS INTEGER, OUTPUT_TOKENS INTEGER, TOTAL_TOKENS INTEGER,
                 STATUS TEXT NOT NULL CHECK (STATUS IN ('running','completed','failed','invalid_response')),
@@ -27,7 +27,7 @@ class AIRequestLog:
                 RECORD_TYPE TEXT NOT NULL DEFAULT 'REQUEST', CHAT_MESSAGE_ID INTEGER
             )""")
             columns = {row[1] for row in conn.execute("PRAGMA table_info(AI_REQUEST_LOG)")}
-            for column, kind in (("FULL_PROMPT", "TEXT"), ("INPUT_TOKENS", "INTEGER"),
+            for column, kind in (("FULL_PROMPT", "TEXT"), ("PROMPT_NAME", "TEXT"), ("INPUT_TOKENS", "INTEGER"),
                                  ("OUTPUT_TOKENS", "INTEGER"), ("TOTAL_TOKENS", "INTEGER"),
                                  ("RECORD_TYPE", "TEXT NOT NULL DEFAULT 'REQUEST'"), ("CHAT_MESSAGE_ID", "INTEGER")):
                 if column not in columns:
@@ -52,6 +52,24 @@ class AIRequestLog:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_request_log_user_time ON AI_REQUEST_LOG (USERNAME,DT_STARTED DESC)")
             conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_request_log_legacy_chat ON AI_REQUEST_LOG (CHAT_MESSAGE_ID)
                 WHERE RECORD_TYPE='LEGACY_AGGREGATE'""")
+            self._restore_classification_prompt_text(conn)
+
+    @staticmethod
+    def _restore_classification_prompt_text(conn):
+        """Recover the exact user message from earlier derivative requests."""
+        conn.execute("""WITH missing AS (
+            SELECT LOG_ID, CASE WHEN json_valid(FULL_PROMPT) THEN FULL_PROMPT END AS body
+            FROM AI_REQUEST_LOG
+            WHERE FEATURE='rfq' AND FORM_TYPE='derivatives_classification'
+                AND RECORD_TYPE='REQUEST' AND PROMPT_TEXT='' AND FULL_PROMPT IS NOT NULL
+        ), recovered AS (
+            SELECT LOG_ID, json_extract(body, '$.messages[1].content') AS content
+            FROM missing
+            WHERE json_extract(body, '$.messages[1].role')='user'
+                AND json_type(body, '$.messages[1].content')='text'
+        )
+        UPDATE AI_REQUEST_LOG SET PROMPT_TEXT=recovered.content
+        FROM recovered WHERE AI_REQUEST_LOG.LOG_ID=recovered.LOG_ID AND trim(recovered.content)<>''""")
 
     @staticmethod
     def _allow_unknown_prompt_provenance(conn):
@@ -99,12 +117,12 @@ class AIRequestLog:
         with closing(sqlite3.connect(self.database_path, timeout=30)) as conn, conn:
             row = conn.execute("""INSERT INTO AI_REQUEST_LOG (
                 FEATURE,FORM_TYPE,USERNAME,PROMPT_TEXT,FULL_PROMPT,DT_STARTED,
-                PROMPT_ID,PROMPT_VERSION,MODEL,STATUS,RECORD_TYPE,CHAT_MESSAGE_ID
-                ) VALUES(?,?,?,?,?,?,?,?,?,'running',?,?)""",
+                PROMPT_ID,PROMPT_NAME,PROMPT_VERSION,MODEL,STATUS,RECORD_TYPE,CHAT_MESSAGE_ID
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,'running',?,?)""",
                 (feature, form_type, username, text,
                  json.dumps(full_prompt, ensure_ascii=False, allow_nan=False) if full_prompt is not None else None,
                  datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-                 prompt.id, prompt.version, prompt.model, record_type, chat_message_id))
+                 prompt.id, prompt.key, prompt.version, prompt.model, record_type, chat_message_id))
             return row.lastrowid
 
     def finish(self, log_id, *, status, result=None, error=None):

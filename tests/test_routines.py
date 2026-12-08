@@ -64,6 +64,9 @@ class RoutineTests(unittest.TestCase):
         self.now = datetime(2026, 11, 3, 10, 0, tzinfo=TZ)
         self.service = RoutineService(self.db, clock=lambda: self.now)
         single_ntnb_activity(self.service)
+        store = PromptStore(self.db)
+        for key in ("assistant", "quote_import"):
+            store.seed("routine_policy", key, f"SQLite policy fixture for {key}.", "test-model")
 
     def execute(self, sql, args=()):
         with closing(sqlite3.connect(self.db)) as conn, conn:

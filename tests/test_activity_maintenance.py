@@ -53,6 +53,7 @@ def populate(path):
     engine = RoutineService(path)
     engine.ensure_schema()
     PromptStore(path).seed('routines', ROUTINE, 'Preserve existing rules.', 'test-model')
+    PromptStore(path).seed('activity_maintenance', 'configure_activity', 'Test-only maintenance instructions.', 'test-model')
     with engine.connection(immediate=True) as conn:
         conn.executescript("""CREATE TABLE USER_KEYS(KEY_ID INTEGER PRIMARY KEY,USR_NAME TEXT,ROLE TEXT,FL_ACTIVE INTEGER);
             INSERT INTO USER_KEYS VALUES(1,'Master','master',1),(2,'Other','master',1),(3,'Trader','trader',1);""")

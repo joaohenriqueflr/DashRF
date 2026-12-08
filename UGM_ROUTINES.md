@@ -48,18 +48,17 @@ As quinze atividades estão em preparação, com um prompt mock independente por
 Os antigos espaços genéricos de NTN-F e Crédito ficam inativos; suas definições, permissões e históricos são conservados. O catálogo é instalado automaticamente apenas em um banco novo. Para atualizar um banco existente, a instalação é explícita e não sobrescreve as atividades e prompts que já existem:
 
 ```python
-from services.prompts import PromptStore
 from services.routines import RoutineService
-from services.routine_catalog import install_import_catalog, install_mock_prompts
+from services.routine_catalog import install_import_catalog
 
 engine = RoutineService('data/fixed_income.db')
 engine.ensure_schema()
 with engine.connection(immediate=True) as conn:
     install_import_catalog(conn)
-store = PromptStore(engine.database_path)
-model = store.get_active('routines', 'NTNB_RUN').model
-install_mock_prompts(store, model)
 ```
+
+Em um banco novo, cadastre ou transfira as versões ativas dos prompts no SQLite em `AI_PROMPTS`, usando a feature `routines` e a chave de cada atividade. O catálogo instala as atividades. O aplicativo lê os prompts cadastrados no banco.
+Para rotinas com IA, transfira também as chaves `assistant` e `quote_import` da feature `routine_policy`.
 
 Na próxima etapa, cada atividade poderá receber seu próprio contrato e suas ferramentas. A apresentação continuará compartilhada; a gravação seguirá o executor transacional com revisão, confirmação, substituição e auditoria já existentes.
 

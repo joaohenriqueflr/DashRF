@@ -14,8 +14,15 @@ from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from services.prompts import PromptStore
-from services.routine_catalog import IMPORT_ACTIVITIES, install_import_catalog, install_mock_prompts
+from services.routine_catalog import IMPORT_ACTIVITIES, install_import_catalog
 from services.routines import RoutineService
+
+
+def seed_test_prompts(path):
+    store = PromptStore(path)
+    for definitions in IMPORT_ACTIVITIES.values():
+        for key, name, *_ in definitions:
+            store.seed('routines', key, f'Test mock for {name}.', 'configured-model')
 
 
 class RoutineCatalogTests(unittest.TestCase):
@@ -27,7 +34,7 @@ class RoutineCatalogTests(unittest.TestCase):
         self.engine = RoutineService(self.db, ai_service=self.ai,
             clock=lambda: datetime(2026, 11, 16, 11, 0, tzinfo=ZoneInfo('America/Sao_Paulo')))
         self.engine.ensure_schema()
-        install_mock_prompts(PromptStore(self.db), 'configured-model')
+        seed_test_prompts(self.db)
 
     def test_ntnf_has_two_independent_daily_activities_and_di_is_repeatable(self):
         activities = self.engine.list_activities('NTNF_RUN')
@@ -36,8 +43,7 @@ class RoutineCatalogTests(unittest.TestCase):
         self.assertFalse(activities[0]['OPTIONS_JSON']['repeatable'])
         self.assertTrue(activities[1]['OPTIONS_JSON']['repeatable'])
         prompt = self.engine.load_prompt('NTNF_RUN', 'NTNF_DI_QUOTES')
-        self.assertIn('substituir a cotação anterior', prompt.instructions)
-        self.assertIn('10h30', prompt.instructions)
+        self.assertEqual(prompt.key, 'NTNF_DI_QUOTES')
 
     def test_bank_and_credit_activities_have_exact_sources_and_no_invented_schedules(self):
         expected = {
@@ -95,7 +101,6 @@ class RoutineCatalogTests(unittest.TestCase):
             install_import_catalog(conn)
         store = PromptStore(self.db)
         store.save_version('routines', 'BANK_C6', 'Custom mock instructions', 'another-configured-model')
-        install_mock_prompts(store, 'initial-model')
         self.engine.ensure_schema()
         self.assertEqual(self.engine.load_activity('BANK_RUN', 'BANK_C6')['NM_ACTIVITY'], 'Custom C6')
         self.assertEqual(self.engine.load_prompt('BANK_RUN', 'BANK_C6').instructions, 'Custom mock instructions')
@@ -125,7 +130,7 @@ class RoutineCatalogUITests(unittest.TestCase):
         cls.db = Path(cls.temp.name) / 'catalog.db'
         cls.engine = RoutineService(cls.db, ai_service=Mock())
         cls.engine.ensure_schema()
-        install_mock_prompts(PromptStore(cls.db), 'configured-model')
+        seed_test_prompts(cls.db)
         cls.app = Dash('routine_catalog_tests', suppress_callback_exceptions=True)
         cls.page = types.ModuleType('routine_catalog_ui_page')
         cls.page.__file__ = str(Path(__file__).resolve().parents[1] / 'pages/routines.py')

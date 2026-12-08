@@ -49,6 +49,7 @@ def ensure_user_keys_table():
         columns = [row[1] for row in conn.execute("PRAGMA table_info(USER_KEYS)")]
         if "EMAIL" not in columns:
             conn.execute("ALTER TABLE USER_KEYS ADD COLUMN EMAIL TEXT")
+        conn.execute("UPDATE USER_KEYS SET ROLE = 'APS' WHERE UPPER(TRIM(ROLE)) = 'APS' AND ROLE <> 'APS'")
         conn.execute(
             """
             CREATE UNIQUE INDEX IF NOT EXISTS idx_user_keys_secret
@@ -168,6 +169,7 @@ layout = dbc.Container(
                             options=[
                                 {"label": "Trader", "value": "trader"},
                                 {"label": "GWM", "value": "gwm"},
+                                {"label": "APS", "value": "APS"},
                                 {"label": "Master", "value": "master"},
                             ],
                             value="trader",
@@ -293,7 +295,9 @@ def create_key(n_clicks, user_name, role, current_user, refresh_value):
     if not user_name:
         return no_update, "Enter a user name before creating a key."
     role_value = role or "trader"
-    if role_value not in {"trader", "master", "gwm"}:
+    if isinstance(role_value, str) and role_value.strip().upper() == "APS":
+        role_value = "APS"
+    if role_value not in {"trader", "master", "gwm", "APS"}:
         return no_update, "Select a valid profile type."
     new_key = secrets.token_urlsafe(10)
     email = _derive_email(user_name)

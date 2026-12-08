@@ -396,6 +396,9 @@ window.dashAgGridFunctions.rfqLimitHighlight = function (params) {
     };
 
     dc.rfq.copyGridToClipboard = function (nClicks, rowData, columnDefs) {
+        if (Array.isArray(rowData) && rowData.some(function (row) { return row.prototype === true; })) {
+            return dc.derivativeRfq.copyGrid(nClicks, rowData, columnDefs);
+        }
         if (!nClicks) {
             return window.dash_clientside.no_update;
         }

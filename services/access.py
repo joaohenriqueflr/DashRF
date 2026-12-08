@@ -67,16 +67,20 @@ def current_profile(user=None, database_path=None):
             "email": row["EMAIL"], "role": row["ROLE"]}
 
 
+def has_gwm_access(role):
+    return str(role or "").strip().lower() in ("gwm", "aps")
+
+
 def is_gwm(user=None, database_path=None):
     profile = current_profile(user, database_path)
-    return bool(profile and str(profile.get("role", "")).lower() == "gwm")
+    return bool(profile and has_gwm_access(profile.get("role")))
 
 
 def internal_access_denied(user=None):
     user = user if isinstance(user, dict) else {}
     profile = current_profile(user)
     if profile:
-        return str(profile.get("role", "")).lower() == "gwm"
+        return has_gwm_access(profile.get("role"))
     if has_request_context() and current_app.config.get("DASHRF_PROFILE_ACCESS"):
         return True
     # A revoked identity or a failed lookup must not open restricted pages.
@@ -96,7 +100,7 @@ def guard_layout(layout):
 
             return html.Div([
                 html.H3("Access unavailable"),
-                html.P("This page is unavailable for the GWM profile." if is_gwm(current_user)
+                html.P("This page is unavailable for the GWM and APS profiles." if is_gwm(current_user)
                        else "Log in using the account bubble to access this page."),
                 dcc.Link("Open Request for Quote", href="/rfq"),
             ], className="page-container", role="alert")
@@ -129,5 +133,5 @@ def install_access_controls(app):
         if callback_request:
             callback = app.callback_map.get(body.get("output"), {}).get("callback")
             if getattr(callback, "__module__", None) in GWM_RESTRICTED_MODULES:
-                return {"error": "This page is unavailable for the GWM profile."}, 403
+                return {"error": "This page is unavailable for the GWM and APS profiles."}, 403
         return None

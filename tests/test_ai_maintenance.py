@@ -117,6 +117,22 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(result["trend"][0]["BUCKET"], "00:00")
         self.assertEqual(result["trend"][0]["TOTAL_TOKENS"], 25)
 
+    def test_year_to_date_groups_local_monday_weeks_and_clips_both_date_boundaries(self):
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.executemany("UPDATE AI_REQUEST_LOG SET DT_STARTED=?, USERNAME='Alice', FEATURE='routines', "
+                             "FORM_TYPE='NTNB_RUN' WHERE LOG_ID=?", [
+                ("2026-01-01T02:59:00Z", 1),  # December 31 locally
+                ("2026-01-01T03:00:00Z", 2),
+                ("2026-01-05T02:59:00Z", 5),  # Sunday locally
+                ("2026-01-06T02:59:00Z", 6),  # Monday locally
+                ("2026-01-06T03:00:00Z", 3),  # After the reference date
+            ])
+        report = self.engine.usage("2026-01-05", user="Alice", workload=scope_value("routines", "NTNB_RUN"), period="YTD")
+        self.assertEqual([(row["BUCKET"], row["TOTAL_TOKENS"]) for row in report["trend"]],
+                         [("2025-12-29", 145), ("2026-01-05", 8)])
+        self.assertEqual(report["selected"]["TOTAL_TOKENS"], 153)
+        self.assertEqual(report["selected"]["REQUESTS"], 2)
+
     def test_model_breakdown_uses_recorded_models_and_preserves_unknown_history(self):
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE AI_REQUEST_LOG SET MODEL='model-b' WHERE LOG_ID=6")
@@ -397,6 +413,19 @@ class MaintenanceUITests(unittest.TestCase):
             {"data": {"USERNAME": "Alice", "WORKLOAD": scope}}}, "aim-usage-user-routines-grid.cellClicked")
         self.assertEqual(response["aim-usage-user"]["value"], "Alice")
         self.assertEqual(response["aim-usage-workload"]["value"], scope)
+
+    def test_year_to_date_renders_weekly_and_inspects_matching_year(self):
+        scope = scope_value("routines", "NTNB_RUN")
+        response = self.dispatch("aim-usage-content.children", {"aim-usage-date.date": "2026-11-09",
+            "aim-usage-user.value": "Alice", "aim-usage-workload.value": scope, "aim-period.value": "YTD"})
+        rendered = json.dumps(response)
+        self.assertIn("Weekly reported tokens", rendered)
+        self.assertIn("Year-to-date tokens", rendered)
+        self.assertNotIn("Daily tokens", rendered)
+        linked = self.page.navigation_changes(self.engine, "aim-usage-inspect", {"tab": "usage"},
+                                              ("2026-11-09", "Alice", scope, "YTD"))
+        self.assertEqual((linked["tab"], linked["start"], linked["end"], linked["user"], linked["workload"]),
+                         ("requests", "2026-01-01", "2026-11-09", "Alice", scope))
 
     def test_activation_callback_saves_once_and_rejects_replay(self):
         store = PromptStore(self.db)

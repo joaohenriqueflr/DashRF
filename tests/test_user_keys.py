@@ -104,6 +104,24 @@ class UserKeysTests(unittest.TestCase):
             self.page.activate_key(1, "test-trader-key")
             self.assertEqual(session["user_key_id"], 8)
 
+    def test_aps_role_is_stored_uppercase_for_existing_and_new_keys(self):
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("""
+                INSERT INTO USER_KEYS (KEY_ID, SECRET_KEY, USR_NAME, ROLE, FL_ACTIVE)
+                VALUES (31, 'test-existing-aps-key', 'Existing APS', 'aps', 1)
+            """)
+        self.page.ensure_user_keys_table()
+        existing, _, _ = self.page.activate_key(1, "test-existing-aps-key")
+        self.assertEqual((existing["key_id"], existing["role"]), (31, "APS"))
+
+        refresh, _ = self.page.create_key(1, "New APS", "APS", {"role": "master"}, 0)
+        self.assertEqual(refresh, 1)
+        with closing(sqlite3.connect(self.db)) as conn:
+            key, role = conn.execute("SELECT SECRET_KEY, ROLE FROM USER_KEYS WHERE USR_NAME='New APS'").fetchone()
+        self.assertEqual(role, "APS")
+        profile, _, _ = self.page.activate_key(1, key)
+        self.assertEqual(profile["role"], "APS")
+
     def test_unknown_profile_type_is_rejected(self):
         from dash import no_update
 

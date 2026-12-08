@@ -1,6 +1,6 @@
 """UGM AI Maintenance: usage, versioned prompts, and linked audit explorers."""
 
-from datetime import date
+from datetime import date, timedelta
 import difflib
 import hashlib
 import json
@@ -12,7 +12,7 @@ from dash.exceptions import PreventUpdate
 import dash_ag_grid as dag
 import plotly.graph_objects as go
 
-from services.ai_maintenance import AIMaintenanceService, ALL, UNKNOWN, LOCAL_TZ, local_stamp, scope_value
+from services.ai_maintenance import AIMaintenanceService, ALL, UNKNOWN, LOCAL_TZ, local_stamp, scope_value, usage_start
 from services.prompts import PromptConflictError
 from services.activity_maintenance import ActivityMaintenanceService
 
@@ -216,15 +216,22 @@ def layout():
             ]),
             activity_maintenance_panel(),
             html.Section(id="aim-usage-panel", children=[
-                html.Div(className="aim-usage-filters", children=[
+                html.Div([
+                    html.H2("Usage overview"),
+                    button("Inspect matching requests →", "aim-usage-inspect"),
+                ], className="aim-usage-heading"),
+                html.Div(className="aim-panel aim-usage-filters", children=[
                     field("Reference date", dcc.DatePickerSingle(id="aim-usage-date", date=today.isoformat(), max_date_allowed=today,
                                                                  display_format="DD MMM YYYY", className="aim-date")),
                     field("User", dropdown("aim-usage-user", "All users")),
                     field("Routine / feature", dropdown("aim-usage-workload", "All routines & features")),
+                    html.Fieldset([
+                        html.Legend("Reporting period"),
+                        dcc.RadioItems(id="aim-period", value="MTD", options=[{"label": "Daily", "value": "DLY"},
+                            {"label": "Month to date", "value": "MTD"},
+                            {"label": "Year to date", "value": "YTD"}], inline=True, className="aim-period"),
+                    ], className="aim-period-field"),
                 ]),
-                html.Div([dcc.RadioItems(id="aim-period", value="MTD", options=[{"label": "Daily · DLY", "value": "DLY"},
-                    {"label": "Month to date · MTD", "value": "MTD"}], inline=True, className="aim-period"),
-                    button("Inspect matching requests →", "aim-usage-inspect")], className="aim-sectionbar"),
                 dcc.Loading(html.Div(id="aim-usage-content"), type="circle", color="#b30e20"),
             ]),
             html.Section(id="aim-prompts-panel", style={"display": "none"}, children=[
@@ -576,9 +583,10 @@ def maintenance_action(send, apply, cancel, removals, user, selection, text, con
 
 def usage_table(identity, rows, columns):
     return dag.AgGrid(id=identity, rowData=rows, columnDefs=columns, className="ag-theme-alpine aim-grid aim-usage-grid",
-                     defaultColDef={"resizable": True, "sortable": True, "flex": 1, "minWidth": 40,
+                     defaultColDef={"resizable": True, "sortable": True, "flex": 1, "minWidth": 65,
                                     "wrapText": True, "autoHeight": True, "wrapHeaderText": True, "autoHeaderHeight": True},
-                     dashGridOptions={"domLayout": "autoHeight", "suppressHorizontalScroll": False}, style={"width": "100%"})
+                     dashGridOptions={"domLayout": "autoHeight", "suppressHorizontalScroll": False,
+                                      "overlayNoRowsTemplate": "No records match these filters."}, style={"width": "100%"})
 
 
 @callback(Output("aim-usage-content", "children"), Input("current-user", "data"), Input("aim-usage-date", "date"),
@@ -590,27 +598,77 @@ def load_usage(user, as_of, username, workload, period, _refresh):
         return []
     try:
         snapshot = engine.usage(as_of, user=username, workload=workload, period=period)
+        daily = period == "DLY"
+        yearly = period == "YTD"
+        ref_date = date.fromisoformat(as_of)
+        start_date = usage_start(as_of, period)
+        day_label = ref_date.strftime("%d %b %Y")
+        month_label = f"{ref_date.strftime('01 %b')} – {day_label}" if ref_date.day != 1 else day_label
+        year_label = f"01 Jan – {day_label}" if start_date != ref_date else day_label
+        chart_period, chart_dates = {
+            "DLY": ("Hourly", day_label), "MTD": ("Daily", month_label), "YTD": ("Weekly", year_label),
+        }[period]
+        metric_periods = (
+            (("yearly", "Year-to-date tokens", year_label, "YTD"),) if yearly else
+            (("daily", "Daily tokens", day_label, "DLY"), ("monthly", "Month-to-date tokens", month_label, "MTD"))
+        )
         metrics = []
-        for key, label, detail in (("daily", "Daily · DLY", as_of), ("monthly", "Month to date · MTD", as_of[:7] + "-01 through " + as_of)):
+        for key, label, detail, metric_period in metric_periods:
             total = snapshot[key]
-            metrics.append(html.Div([html.Span(label, className="aim-metric-label"), html.Strong(number(total["TOTAL_TOKENS"])),
-                html.Small(f"reported tokens · {number(total['REQUESTS'])} model calls"), html.Small(detail)],
-                className="aim-metric" + (" aim-metric-selected" if (key == "daily") == (period == "DLY") else "")))
+            selected = metric_period == period
+            metrics.append(html.Div([
+                html.Div([
+                    html.H3(label, className="aim-metric-label"),
+                    html.Span("Selected period", className="aim-metric-badge") if selected else None,
+                ], className="aim-metric-heading"),
+                html.Strong(number(total["TOTAL_TOKENS"])),
+                html.Small(f"{detail} · {number(total['REQUESTS'])} model calls"),
+            ], className="aim-metric" + (" aim-metric-selected" if selected else "")))
         chosen = snapshot["selected"]
-        metrics.append(html.Div([html.Span("Token mix · " + period, className="aim-metric-label"),
-            html.Div([html.Div([html.Small("Input"), html.Strong(number(chosen["INPUT_TOKENS"]))]),
-                      html.Div([html.Small("Output"), html.Strong(number(chosen["OUTPUT_TOKENS"]))])], className="aim-mix")], className="aim-metric"))
+        metrics.append(html.Div([
+            html.H3("Token mix", className="aim-metric-label"),
+            html.Div([
+                html.Div([html.Small("Input", className="aim-token-input"), html.Strong(number(chosen["INPUT_TOKENS"]))]),
+                html.Div([html.Small("Output", className="aim-token-output"), html.Strong(number(chosen["OUTPUT_TOKENS"]))]),
+            ], className="aim-mix"),
+        ], className="aim-metric"))
         trend = snapshot["trend"]
         figure = go.Figure()
-        for name, field_name, color in (("Input", "INPUT_TOKENS", "#75889d"), ("Output", "OUTPUT_TOKENS", "#be4354")):
+        hover_date = "%{x}" if daily else "%{x|%d %b %Y}"
+        bar_options = {}
+        if yearly:
+            weeks = [date.fromisoformat(row["BUCKET"]) for row in trend]
+            hover_date = "%{customdata}"
+            bar_options = {
+                "customdata": [
+                    f"{max(week, start_date):%d %b} – {min(week + timedelta(days=6), ref_date):%d %b %Y}"
+                    for week in weeks
+                ],
+                "width": timedelta(days=5).total_seconds() * 1000,
+            }
+        for name, field_name, color in (("Input", "INPUT_TOKENS", "#506b87"), ("Output", "OUTPUT_TOKENS", "#b52742")):
             figure.add_bar(name=name, x=[r["BUCKET"] for r in trend], y=[r[field_name] for r in trend], marker_color=color,
-                           hovertemplate="%{x}<br>" + name + ": %{y:,} tokens<extra></extra>")
-        figure.update_layout(barmode="stack", height=250, margin=dict(l=55, r=20, t=25, b=50),
-            paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", font=dict(family="Arial", size=12, color="#374151"),
-            yaxis_title="Reported tokens", xaxis_title="Hour · São Paulo" if period == "DLY" else "Date · São Paulo",
-            legend=dict(orientation="h", x=1, xanchor="right", y=1.15), yaxis=dict(gridcolor="#e5e7eb"))
-        if not trend:
-            figure.add_annotation(text="No AI usage in this period", x=.5, y=.5, xref="paper", yref="paper", showarrow=False)
+                           hovertemplate=hover_date + "<br>" + name + ": %{y:,} tokens<extra></extra>", **bar_options)
+        figure.update_layout(barmode="stack", height=280, margin=dict(l=10, r=12, t=38, b=12),
+            paper_bgcolor="#fff", plot_bgcolor="#fff", font=dict(family="Arial, sans-serif", size=11, color="#4a5869"),
+            legend=dict(orientation="h", x=0, y=1, yanchor="bottom", traceorder="normal"),
+            xaxis=dict(automargin=True, nticks=8, showgrid=False, tickformat=None if daily else "%d %b"),
+            yaxis=dict(automargin=True, rangemode="tozero", gridcolor="#e7ecf2", zerolinecolor="#d6dfe8",
+                       tickformat="~s", nticks=6))
+        if yearly:
+            first_week = start_date - timedelta(days=start_date.weekday())
+            last_week = ref_date - timedelta(days=ref_date.weekday())
+            ticks = [start_date.replace(month=month).isoformat() for month in range(1, ref_date.month + 1, 2)]
+            figure.update_xaxes(type="date", range=[(first_week - timedelta(days=3)).isoformat(),
+                                                   (last_week + timedelta(days=4)).isoformat()],
+                               tickmode="array", tickvals=ticks, ticktext=[
+                                   date.fromisoformat(tick).strftime("%b") for tick in ticks
+                               ])
+        elif not daily and len(trend) == 1:
+            figure.update_xaxes(tickmode="array", tickvals=[trend[0]["BUCKET"]])
+        if not any(row[field] is not None for row in trend for field in ("INPUT_TOKENS", "OUTPUT_TOKENS")):
+            figure.add_annotation(text="No input or output tokens reported" if trend else "No AI usage in this period",
+                                  x=.5, y=.5, xref="paper", yref="paper", showarrow=False)
         numeric_columns = [{"headerName": label, "field": name, "type": "numericColumn", "valueFormatter":
                             {"function": "params.value == null ? '—' : params.value.toLocaleString('en-US')"}}
                            for name, label in (("REQUESTS", "Calls"), ("INPUT_TOKENS", "Input"), ("OUTPUT_TOKENS", "Output"), ("TOTAL_TOKENS", "Total"))]
@@ -619,27 +677,34 @@ def load_usage(user, as_of, username, workload, period, _refresh):
         routine_column = {"field": "ROUTINE_NAME", "headerName": "Routine / feature", "flex": 1.8, "tooltipField": "ROUTINE_NAME"}
         interaction_column = {"field": "INTERACTIONS", "headerName": "Interactions", "type": "numericColumn", "valueFormatter":
                               {"function": "params.value == null ? '—' : params.value.toLocaleString('en-US')"}}
-        return [html.Div(metrics, className="aim-metrics"),
-            html.Section([html.H2("Token consumption · " + period), dcc.Graph(figure=figure, config={"displayModeBar": False, "responsive": True})], className="aim-panel aim-chart-panel"),
+        return [html.Div(metrics, className="aim-metrics aim-metrics-yearly" if yearly else "aim-metrics"),
+            html.Section([
+                html.H3("Token consumption"),
+                html.P(f"{chart_period} reported tokens · {chart_dates} · São Paulo",
+                       className="aim-note"),
+                dcc.Graph(figure=figure, config={"displayModeBar": False, "responsive": True}),
+                html.P(f"{chosen['MISSING_USAGE']} calls without reported usage · {chosen['HISTORICAL_RECORDS']} historical aggregates. "
+                       "A dash indicates unreported usage. Historical totals only contribute to token counts.",
+                       className="aim-usage-data-note"),
+            ], className="aim-panel aim-chart-panel"),
             html.Div(className="aim-breakdowns", children=[
-                html.Section([html.H2("By user"), html.P("Select a row to filter usage.", className="aim-note"), usage_table("aim-usage-users-grid", snapshot["users"],
+                html.H3("Usage breakdown", className="aim-breakdowns-heading"),
+                html.Section([html.H4("By user"), html.P("Select a row to filter usage.", className="aim-note"), usage_table("aim-usage-users-grid", snapshot["users"],
                     [user_column, *numeric_columns])], className="aim-panel"),
-                html.Section([html.H2("By routine / feature"), html.P("Select a row to filter usage.", className="aim-note"), usage_table("aim-usage-workloads-grid", snapshot["workloads"],
+                html.Section([html.H4("By routine / feature"), html.P("Select a row to filter usage.", className="aim-note"), usage_table("aim-usage-workloads-grid", snapshot["workloads"],
                     [routine_column, *numeric_columns])], className="aim-panel"),
-                html.Section([html.H2("By model"), html.P("Reported model for each request; historical model provenance stays unknown.", className="aim-note"),
+                html.Section([html.H4("By model"), html.P("Reported model for each request; historical model provenance stays unknown.", className="aim-note"),
                     usage_table("aim-usage-models-grid", snapshot["models"], [
                         {"field": "MODEL", "headerName": "Model", "flex": 1.8, "tooltipField": "MODEL", "valueFormatter":
                          {"function": "params.value == null ? 'Unknown model' : params.value"}}, *numeric_columns])],
                     className="aim-panel aim-breakdown-wide"),
-                html.Section([html.H2("By user × routine / feature"), html.P("Select a row to filter by both user and routine.", className="aim-note"),
+                html.Section([html.H4("By user × routine / feature"), html.P("Select a row to filter by both user and routine.", className="aim-note"),
                     usage_table("aim-usage-user-routines-grid", snapshot["user_routines"], [
                         user_column, routine_column, *numeric_columns[1:], interaction_column]),
                     html.P("Interactions count routine chat messages by operational date, including chats with no AI call. "
                            "Tokens use request start times. Interactions are available for UGM routines only.", className="aim-note")],
                     className="aim-panel aim-breakdown-wide"),
             ]),
-            html.P(f"{chosen['MISSING_USAGE']} calls without reported usage · {chosen['HISTORICAL_RECORDS']} historical aggregates. "
-                   "Unreported usage is not zero. Historical totals contribute tokens, not individual call counts.", className="aim-note"),
         ]
     except (ValueError, TypeError):
         return message("Choose a valid reference date and filters.", error=True)
@@ -791,7 +856,7 @@ def inspect_request(log_id, filters, user):
             content.append(message((row["ERROR_TYPE"] or "Recorded error") + ": " + (row["ERROR_MESSAGE"] or "No error message recorded."), error=True))
         if historical:
             content.append(html.P("This historical total may combine several old calls. Unknown model and prompt provenance have not been inferred.", className="aim-note"))
-        content.extend([details("Submitted text · PROMPT_TEXT", row["PROMPT_TEXT"]),
+        content.extend([details("Model input · PROMPT_TEXT", row["PROMPT_TEXT"]),
             details("Original request payload · FULL_PROMPT", row.get("FULL_PROMPT")), details("Model output · MODEL_OUTPUT", row["MODEL_OUTPUT"]),
             details("Raw AI request log row", row)])
         chat = engine.record("chats", row["CHAT_MESSAGE_ID"]) if row["CHAT_MESSAGE_ID"] is not None else None
@@ -832,9 +897,9 @@ def navigation_changes(engine, trigger, state, usage_scope, *, chat_click=None, 
     elif trigger == "aim-usage-inspect":
         remember()
         as_of, user, workload, period = usage_scope
-        date.fromisoformat(as_of)
+        start = usage_start(as_of, period).isoformat()
         clear_requests()
-        result.update(tab="requests", start=as_of if period == "DLY" else as_of[:7] + "-01", end=as_of,
+        result.update(tab="requests", start=start, end=as_of,
                       user=user, workload=workload, chat_id=None)
     elif trigger == "aim-chat-requests" and state.get("selected_chat") is not None:
         context = engine.linked_context(state["selected_chat"])

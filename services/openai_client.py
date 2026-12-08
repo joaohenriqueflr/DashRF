@@ -127,19 +127,19 @@ def _chat_messages(items):
     return messages
 
 
-def _request_context(prompt, payload, items, audit_context):
+def _request_context(prompt, request, payload, audit_context):
     context = dict(audit_context or {})
     payload = payload if isinstance(payload, dict) else {}
     text = context.get("text")
     if text is None:
         text = payload.get("request_text", payload.get("text"))
-    if text is None and items:
-        for item in reversed(items):
-            if _field(item, "role") == "user":
-                text = _field(item, "content", "")
+    if text is None or isinstance(text, str) and not text.strip():
+        text = prompt.instructions
+        for message in reversed(request["messages"]):
+            content = message.get("content")
+            if message["role"] == "user" and content and (not isinstance(content, str) or content.strip()):
+                text = content
                 break
-    if text is None:
-        text = ""
     if not isinstance(text, str):
         text = json.dumps(text, ensure_ascii=False, allow_nan=False)
     return {
@@ -282,12 +282,11 @@ class OpenAIService:
                           response_id=getattr(source, "response_id", None), model=getattr(source, "model", None),
                           **{name: getattr(source, name, None) for name in ("input_tokens", "output_tokens", "total_tokens")}) from exc
 
-    def _request(self, *, prompt, request, parse, payload=None, items=None, audit_context=None,
-                 _personal_fallback=False):
+    def _request(self, *, prompt, request, parse, payload=None, audit_context=None, _personal_fallback=False):
         """The only SDK access point; begin is committed before any API access."""
         audit = AIRequestLog(self.database_path)
         audit.ensure_schema()
-        context = _request_context(prompt, payload, items, audit_context)
+        context = _request_context(prompt, request, payload, audit_context)
         log_id = audit.begin(prompt=prompt, full_prompt=request, **context)
         details = {"log_id": log_id}
         use_personal_fallback = False
@@ -328,7 +327,7 @@ class OpenAIService:
                 logger.warning("UBS gateway unavailable; using personal OpenAI fallback.")
                 # Commit the failed UBS attempt before starting a separately audited call.
                 return self._request(prompt=prompt, request=request, parse=parse, payload=payload,
-                                     items=items, audit_context=audit_context, _personal_fallback=True)
+                                     audit_context=audit_context, _personal_fallback=True)
             raise
         except Exception as exc:
             error = AIError("The AI returned an unreadable response. Please try again.",
@@ -361,7 +360,7 @@ class OpenAIService:
             return ConversationResult(output, _field(content, "content") or "", details["response_id"], details["model"],
                                       **{name: details[name] for name in ("input_tokens", "output_tokens", "total_tokens", "log_id")})
 
-        return self._request(prompt=prompt, request=request, parse=parse, items=items, audit_context=audit_context)
+        return self._request(prompt=prompt, request=request, parse=parse, audit_context=audit_context)
 
     def extract(self, *, prompt, payload, schema, schema_name, audit_context=None):
         """One strict structured-output request, centrally audited before parsing."""

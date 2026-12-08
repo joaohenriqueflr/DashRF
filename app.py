@@ -243,7 +243,7 @@ def update_user_fab(current_user):
         email = f"{handle}@trading.com" if handle else "user@trading.com"
     role = current_user.get("role") or ""
     if role:
-        role_display = "GWM" if role.lower() == "gwm" else role.replace("_", " ").strip().title()
+        role_display = role.upper() if role.lower() in ("gwm", "aps") else role.replace("_", " ").strip().title()
     else:
         role_display = "--"
     return initials, initials, user_name, email, role_display, "user-fab"

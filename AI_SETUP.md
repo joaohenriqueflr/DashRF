@@ -116,9 +116,12 @@ Model API calls use a 45-second timeout with `store=False`.
 | `FL_ACTIVE` | Whether this version is active |
 | `DT_CREATED` | UTC creation timestamp |
 
-The RFQ entries are `fill_sovereign`, `fill_corporate`, and `fill_derivatives`, all
-under `FEATURE = 'rfq'`. The active SQLite row selects the model for each form;
-previous versions are retained as inactive history. The active sovereign/corporate prompts
+RFQ prompts use asset-first keys under `FEATURE = 'rfq'`. The bond forms use
+`sovereign_fill` and `corporate_fill`. The derivatives workflow uses
+`derivatives_parse_strategy`, `derivatives_classify_strategy`, and
+`derivatives_rfq_text`. The legacy form prompt is `derivatives_fill`.
+The active SQLite row selects the model for each activity. Previous versions
+remain in the database. The active sovereign/corporate prompts
 explicitly treat `500k`, `2mm`, and `10k` as trade values (500,000,
 2,000,000, and 10,000 in `volume`) and `500q`, `10q`, and `25q` as quantities
 (500, 10, and 25 in `quantity`). Startup never seeds or overwrites instructions
@@ -253,12 +256,14 @@ RFQ table submission.
 
 ## AI request history
 
-Auditing now happens inside the shared `OpenAIService`, for **all** SDK requests,
-including RFQ, routine extraction and routine conversations. Feature callbacks must
-not create their own begin/finish records. `extract` and `converse` accept
-`audit_context` (`username`, `form_type`, `text`, optional `chat_message_id`) and
-return `log_id`; backend validation can mark that same row invalid. The default
-database is `data/fixed_income.db`; isolated callers/tests pass `database_path`.
+All AI integrations must use the shared `OpenAIService` and its `AIRequestLog`
+audit path. This includes classification, extraction, conversations, retries,
+provider fallbacks, and new providers. The transport owns provider access and
+the request audit lifecycle. `extract` and `converse` accept `audit_context`
+(`username`, `form_type`, `text`, optional `chat_message_id`) and return `log_id`.
+Backend validation can mark that same row invalid. The default database is
+`data/fixed_income.db`. Isolated callers and tests pass `database_path`.
+See [AGENTS.md](AGENTS.md) for the project-wide integration rule.
 
 `RECORD_TYPE='REQUEST'` identifies individual attempts. `LEGACY_AGGREGATE` rows
 preserve previously consolidated routine usage and must be excluded when counting
@@ -272,7 +277,14 @@ of RFQ submission. The request is committed before the API call and completed wh
 the response is processed. Canceling the modal or never creating an RFQ does not
 remove its history. Repeating the same text creates a separate row each time.
 
-The log stores the user's original `PROMPT_TEXT`, session `USERNAME`, UTC
+`PROMPT_TEXT` stores the original submitted text when available. For structured
+input such as derivative classification, it stores the exact outgoing user
+message, including the strategy JSON. For a system-only request, it stores the
+system instructions. During audit schema initialization, earlier derivative
+classification rows with blank `PROMPT_TEXT` are filled from their saved
+`FULL_PROMPT` when that snapshot contains the original user message.
+
+The log also stores the session `USERNAME`, UTC
 `DT_STARTED` / `DT_FINISHED`, and the original `MODEL_OUTPUT` before Python
 normalizes or rejects its fields. It also records feature/form type, prompt ID and
 version, model, status, and error details. `MODEL_OUTPUT` is the only output column:
@@ -282,13 +294,10 @@ Existing history is migrated to this single column without dropping its records.
 Provider errors are sanitized rather than storing credentials or SDK exception
 messages.
 
-`FULL_PROMPT` contains the complete request body for each new attempt: the model,
-system instructions, serialized user input, requester, complete form contract,
-allowed options, strict output schema, and generation settings. Both logging and
-the SDK use `build_structured_request()` in `services/openai_client.py`, so this is
-the same body sent to the model. API keys and authentication headers are excluded.
-Historical records retain a null `FULL_PROMPT` because their original context was
-not captured; the migration preserves all existing inputs and outputs.
+`FULL_PROMPT` contains the same complete request body passed to the SDK, including
+the model, messages, generation settings, and any schema or tools sent with the
+request. Authentication is handled separately. Historical rows created before
+request snapshots were introduced retain a null `FULL_PROMPT`.
 
 Each new request also records `INPUT_TOKENS`, `OUTPUT_TOKENS`, and `TOTAL_TOKENS`
 from the API response's usage fields. Counts are saved independently of RFQ

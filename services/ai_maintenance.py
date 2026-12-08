@@ -43,6 +43,17 @@ def local_stamp(value, *, naive_tz=timezone.utc):
     return stamp.astimezone(LOCAL_TZ).strftime("%Y-%m-%d %H:%M:%S") if stamp else None
 
 
+def usage_start(as_of, period):
+    selected = date.fromisoformat(as_of)
+    if period == "DLY":
+        return selected
+    if period == "MTD":
+        return selected.replace(day=1)
+    if period == "YTD":
+        return selected.replace(month=1, day=1)
+    raise ValueError("Choose a valid reporting period.")
+
+
 def scope_value(feature, key):
     return json.dumps([feature, key], ensure_ascii=False)
 
@@ -313,10 +324,8 @@ class AIMaintenanceService:
                 FROM AI_REQUEST_LOG r WHERE {where}""", params).fetchone())
 
     def usage(self, as_of, *, user=ALL, workload=ALL, period="MTD"):
-        selected = date.fromisoformat(as_of)
-        month = selected.replace(day=1).isoformat()
-        base = {"start": month, "end": as_of, "user": user, "workload": workload}
-        selected_filters = {**base, "start": as_of if period == "DLY" else month}
+        base = {"end": as_of, "user": user, "workload": workload}
+        selected_filters = {**base, "start": usage_start(as_of, period).isoformat()}
         empty = {"REQUESTS": 0, "HISTORICAL_RECORDS": 0, "MISSING_USAGE": 0, **dict.fromkeys(TOKEN_FIELDS)}
         aggregates = """COUNT(CASE WHEN RECORD_TYPE='REQUEST' THEN 1 END) AS REQUESTS,
             COUNT(CASE WHEN RECORD_TYPE='LEGACY_AGGREGATE' THEN 1 END) AS HISTORICAL_RECORDS,
@@ -329,7 +338,13 @@ class AIMaintenanceService:
                     return dict(empty)
                 where, params = self._where("requests", filters)
                 return dict(conn.execute(f"SELECT {aggregates} FROM AI_REQUEST_LOG r WHERE {where}", params).fetchone())
-            daily, monthly = totals({**base, "start": as_of}), totals(base)
+            if period == "YTD":
+                summary = {"yearly": totals(selected_filters)}
+                selected_total = summary["yearly"]
+            else:
+                summary = {"daily": totals({**base, "start": as_of}),
+                           "monthly": totals({**base, "start": usage_start(as_of, "MTD").isoformat()})}
+                selected_total = summary["daily" if period == "DLY" else "monthly"]
             where, params = self._where("requests", selected_filters)
             grouped = {}
             for label, fields in (("users", "USERNAME"), ("workloads", "FEATURE,FORM_TYPE"),
@@ -355,7 +370,11 @@ class AIMaintenanceService:
                     user_routines[key]["INTERACTIONS"] = chat["INTERACTIONS"]
             grouped["user_routines"] = sorted(user_routines.values(), key=lambda row: (
                 row["TOTAL_TOKENS"] is None, -(row["TOTAL_TOKENS"] or 0), row["USERNAME"] or "", row["FEATURE"], row["FORM_TYPE"]))
-            bucket = "substr(LOCAL_STAMP(DT_STARTED),12,2) || ':00'" if period == "DLY" else "substr(LOCAL_STAMP(DT_STARTED),1,10)"
+            bucket = {
+                "DLY": "substr(LOCAL_STAMP(DT_STARTED),12,2) || ':00'",
+                "MTD": "substr(LOCAL_STAMP(DT_STARTED),1,10)",
+                "YTD": "date(substr(LOCAL_STAMP(DT_STARTED),1,10), '-6 days', 'weekday 1')",
+            }[period]
             trend = [dict(row) for row in conn.execute(f"SELECT {bucket} AS BUCKET,{aggregates} FROM AI_REQUEST_LOG r "
                 f"WHERE {where} GROUP BY {bucket} ORDER BY BUCKET", params)] if has_requests else []
             names = self._names(conn)
@@ -364,8 +383,7 @@ class AIMaintenanceService:
                     row["WORKLOAD"] = scope_value(row["FEATURE"], row["FORM_TYPE"])
                     row["ROUTINE_NAME"] = (names.get(row["FORM_TYPE"], row["FORM_TYPE"]) if row["FEATURE"] == "routines"
                                            else row["FORM_TYPE"] + " · " + row["FEATURE"])
-            return {"daily": daily, "monthly": monthly, "selected": daily if period == "DLY" else monthly,
-                    **grouped, "trend": trend}
+            return {**summary, "selected": selected_total, **grouped, "trend": trend}
 
     def prompt(self, prompt_id):
         with self.connection() as conn:

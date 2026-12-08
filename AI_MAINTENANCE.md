@@ -60,7 +60,7 @@ The page rechecks the profile's key ID, user name, active flag and master role i
   sorting, server-side paging, a complete interaction inspector, day conversation
   and raw row inspection. Conversation grouping includes activity when available.
 - **AI request log:** the same browsing tools, plus model, prompt version, record
-  type and missing-usage filters. Inspect the submitted text, original request,
+  type and missing-usage filters. Inspect the model input, original request,
   model output, error and raw row; open the exact recorded prompt version or
   originating chat. **Back to investigation** restores the previous filters and
   selection.

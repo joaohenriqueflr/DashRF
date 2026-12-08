@@ -1,3 +1,4 @@
+import ast
 from contextlib import closing
 import json
 import os
@@ -61,7 +62,8 @@ class AIServiceTests(unittest.TestCase):
         row, = self.audit_rows()
         self.assertEqual(row["FEATURE"], "screening")
         prompt = self.store.get_active("screening", "extract")
-        self.assertEqual((row["PROMPT_ID"], row["PROMPT_VERSION"]), (prompt.id, prompt.version))
+        self.assertEqual((row["PROMPT_ID"], row["PROMPT_NAME"], row["PROMPT_VERSION"]),
+                         (prompt.id, prompt.key, prompt.version))
         self.assertEqual(args["model"], "model-from-sqlite")
         self.assertEqual(result.data, {"value": 123})
         self.assertNotIn("DEVELOPMENT_NOTE_ONLY", json.dumps(args))
@@ -218,6 +220,25 @@ class AIServiceTests(unittest.TestCase):
             conn.row_factory = sqlite3.Row
             return [dict(row) for row in conn.execute("SELECT * FROM AI_REQUEST_LOG ORDER BY LOG_ID")]
 
+    def test_classification_prompt_backfill_uses_only_the_saved_user_message(self):
+        audit = AIRequestLog(self.db)
+        audit.ensure_schema()
+        prompt = self.store.get_active("screening", "extract")
+        content = '{ "strategy": {"name": "Proteção"} }'
+        request = {"messages": [{"role": "system", "content": "Historical instructions"},
+                                {"role": "user", "content": content}]}
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.executemany("""INSERT INTO AI_REQUEST_LOG (
+                FEATURE,FORM_TYPE,USERNAME,PROMPT_TEXT,FULL_PROMPT,DT_STARTED,STATUS,RECORD_TYPE,PROMPT_ID
+                ) VALUES ('rfq','derivatives_classification','Alice',?,?,'2026-01-01','completed',?,?)""",
+                [("", json.dumps(request), "REQUEST", prompt.id),
+                 ("Existing text", json.dumps(request), "REQUEST", prompt.id),
+                 ("", "invalid JSON", "REQUEST", prompt.id),
+                 ("", json.dumps(request), "LEGACY_AGGREGATE", None)])
+        audit.ensure_schema()
+        audit.ensure_schema()
+        self.assertEqual([row["PROMPT_TEXT"] for row in self.audit_rows()], [content, "Existing text", "", ""])
+
     def response(self, **changes):
         return chat_completion(**{
             "content": '{ "value": 7 }', "model": "actual-model", "response_id": "response-test",
@@ -233,6 +254,7 @@ class AIServiceTests(unittest.TestCase):
             row = self.audit_rows()[-1]
             self.assertEqual(row["STATUS"], "running")
             self.assertIsNone(row["DT_FINISHED"])
+            self.assertEqual((row["PROMPT_NAME"], row["PROMPT_VERSION"]), (prompt.key, prompt.version))
             self.assertEqual(json.loads(row["FULL_PROMPT"]), request)
             return self.response()
 
@@ -269,6 +291,46 @@ class AIServiceTests(unittest.TestCase):
         self.assertEqual(json.loads(row["MODEL_OUTPUT"]), output)
         self.assertEqual((row["USERNAME"], row["PROMPT_TEXT"], row["CHAT_MESSAGE_ID"]), ("Bob", "query the cases", 10))
         self.assertEqual(json.loads(row["FULL_PROMPT"]), client.chat.completions.create.call_args.kwargs)
+
+    def test_requests_without_typed_text_save_model_input_before_provider_access(self):
+        client = Mock()
+        prompt = self.store.get_active("screening", "extract")
+        service = OpenAIService(client=client, database_path=self.db)
+
+        def respond(**request):
+            row = self.audit_rows()[-1]
+            self.assertEqual(row["STATUS"], "running")
+            self.assertEqual(row["PROMPT_TEXT"], request["messages"][-1]["content"])
+            self.assertEqual(json.loads(row["FULL_PROMPT"]), request)
+            return self.response()
+
+        client.chat.completions.create.side_effect = respond
+        service.extract(prompt=prompt, payload={"strategy": {"name": "Proteção"}}, schema={}, schema_name="test")
+        service.converse(prompt=prompt, items=[], tools=[])
+        self.assertEqual([row["STATUS"] for row in self.audit_rows()], ["completed", "completed"])
+
+    def test_provider_sdk_imports_stay_in_the_shared_transport(self):
+        root = Path(__file__).resolve().parents[1]
+        transport = root / "services" / "openai_client.py"
+        provider_modules = {"openai", "aiaas_auth"}
+        bypasses = []
+        for directory, children, files in os.walk(root):
+            children[:] = [name for name in children if not name.startswith(".")
+                           and name not in {"tests", "__pycache__", "node_modules", "venv"}]
+            for name in sorted(files):
+                path = Path(directory) / name
+                if path.suffix != ".py" or path == transport:
+                    continue
+                for node in ast.walk(ast.parse(path.read_bytes(), filename=str(path))):
+                    if isinstance(node, ast.Import):
+                        modules = [alias.name for alias in node.names]
+                    elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                        modules = [node.module]
+                    else:
+                        continue
+                    if any(module.split(".")[0] in provider_modules for module in modules):
+                        bypasses.append(f"{path.relative_to(root)}:{node.lineno}")
+        self.assertEqual(bypasses, [], "Import model provider SDKs only in services/openai_client.py.")
 
     def test_all_provider_and_response_failures_keep_one_record_and_usage(self):
         client = Mock()
@@ -348,7 +410,8 @@ class AIServiceTests(unittest.TestCase):
             columns = {row[1]: row for row in conn.execute("PRAGMA table_info(AI_REQUEST_LOG)")}
             self.assertFalse(columns["PROMPT_ID"][3])
             self.assertFalse(columns["PROMPT_VERSION"][3])
-            self.assertEqual(conn.execute("SELECT PROMPT_TEXT,RECORD_TYPE FROM AI_REQUEST_LOG WHERE LOG_ID=100").fetchone(), ("preserved", "REQUEST"))
+            self.assertEqual(conn.execute("SELECT PROMPT_TEXT,RECORD_TYPE,PROMPT_NAME,PROMPT_VERSION FROM AI_REQUEST_LOG WHERE LOG_ID=100").fetchone(),
+                             ("preserved", "REQUEST", None, 1))
             self.assertEqual(conn.execute("SELECT * FROM custom_audit_view").fetchall(), [(100, "completed")])
             indexes = {row[1] for row in conn.execute("PRAGMA index_list(AI_REQUEST_LOG)")}
             self.assertIn("custom_audit_status", indexes)
