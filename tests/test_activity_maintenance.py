@@ -365,7 +365,7 @@ class ActivityMaintenanceUITests(unittest.TestCase):
         return response.json['response']
 
     def test_new_tab_navigation_and_workspace_are_available(self):
-        self.assertIn('Configurar atividades', self.client.get('/_dash-layout').get_data(as_text=True))
+        self.assertIn('Configurar Atividades', self.client.get('/_dash-layout').get_data(as_text=True))
         nav = self.dispatch('aim-act-routines.children')
         self.assertIn('Run NTN-B', json.dumps(nav, ensure_ascii=False))
         view = self.dispatch('aim-act-heading.children')

@@ -1,5 +1,6 @@
 """Exercise the actual Dash HTTP callbacks against a temporary database."""
 
+from collections import Counter
 from contextlib import closing
 import importlib.util
 import json
@@ -99,6 +100,7 @@ class RFQAITests(unittest.TestCase):
     def dispatch(self, output_fragment, values, changed, match_trade=None, expected_status=200, client=None):
         values = {"rfq-sovereign-assets.data": self.sovereign_assets, "rfq-corporate-options.data": self.corporate_options, **values}
         matches = [(key, spec) for key, spec in self.app.callback_map.items() if output_fragment in key and spec.get("callback")]
+        matches = [(key, spec) for key, spec in matches if key == output_fragment] or matches
         if len(matches) > 1:
             matches = [(key, spec) for key, spec in matches
                        if {f"{item['id']}.{item['property']}" for item in spec["inputs"]}.intersection(changed)]
@@ -127,8 +129,16 @@ class RFQAITests(unittest.TestCase):
             session.clear()
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("DELETE FROM TRADES_OPC")
+            conn.execute("DELETE FROM RFQ_NOTIFICATION_EVENT")
             conn.execute("DELETE FROM RFQ")
             conn.execute("DELETE FROM AI_REQUEST_LOG")
+
+    def test_dash_callback_outputs_are_unique_after_duplicate_hashing(self):
+        response = self.client.get("/_dash-dependencies")
+        self.assertEqual(response.status_code, 200)
+        outputs = Counter(output for callback in response.json
+                          for output in callback["output"].strip(".").split("..."))
+        self.assertEqual({output: count for output, count in outputs.items() if count > 1}, {})
 
     def test_metrics_follow_the_selected_asset_class_and_live_quotes(self):
         from services.rfq_metrics import LOCAL_TZ
@@ -320,7 +330,7 @@ class RFQAITests(unittest.TestCase):
             invalid = edit(ugm, size="invalid")
             self.assertIn("enter a valid number", invalid["ex-feedback"]["children"])
             self.assertEqual(invalid["ex-invalid-edit"]["data"]["fields"], {state["ex-grid.rowData"][0]["id"]: ["size"]})
-            edit(ugm, account="000012", size="100000", delta_type="Limit", limit="38.50")
+            edit(ugm, account="000012", size="100000", delta_type="Limit", limit="38.50", cross_delta_with_mm=True)
             render(client=ugm)
             self.assertEqual(state["ex-grid.dashGridOptions"]["context"]["executionInvalidEdit"], {})
             self.assertEqual(state["ex-grid.dashGridOptions"]["rowHeight"], 36)
@@ -330,6 +340,7 @@ class RFQAITests(unittest.TestCase):
             self.assertNotIn("hedge_side", {c.get("field") for c in state["ex-grid.columnDefs"]})
             self.assertEqual(state["ex-grid.rowData"][0]["delta_type"], "Limit")
             self.assertEqual(state["ex-grid.rowData"][0]["limit"], "38.5000")
+            self.assertTrue(state["ex-grid.rowData"][0]["cross_delta_with_mm"])
             self.assertEqual(state["ex-grid.selectedRows"], {"ids": [state["ex-grid.rowData"][0]["id"]]})
             note_editor = dispatch("ex-note.value", "ex-grid.selectedRows", ugm)
             self.assertEqual(note_editor["ex-note"]["disabled"], False)
@@ -349,12 +360,13 @@ class RFQAITests(unittest.TestCase):
             render(client=ugm)
             self.assertEqual(state["ex-grid.rowData"][0]["executed"], "42000")
             self.assertTrue(state["ex-fill-delta.disabled"])
-            edit(ugm, executed="1", average="38,46")
+            edit(ugm, executed="21000", average="38,46")
             updated_delta = render(client=ugm)
             self.assertNotIn("dashGridOptions", updated_delta["ex-grid"])
             dispatch("ex-identity.children", "ex-revision.data", ugm, code=204)
             self.assertEqual(state["ex-grid.rowData"][0]["display_status"], "Partial")
-            self.assertEqual(state["ex-grid.rowData"][0]["balance"], "99999")
+            self.assertEqual(state["ex-grid.rowData"][0]["balance"], "21000")
+            self.assertEqual(state["ex-grid.rowData"][0]["executed_size"], "50000")
             denied = perform("ex-confirm.n_clicks", aps)
             self.assertIn("permission", denied["ex-feedback"]["children"])
             note_editor = dispatch("ex-note.value", "ex-grid.selectedRows", ugm)
@@ -370,14 +382,23 @@ class RFQAITests(unittest.TestCase):
             cross_values = {"ex-grid.selectedRows": {"ids": [row["id"]]}}
             self.assertTrue(dispatch("ex-confirm.disabled", "ex-grid.selectedRows", ugm, **cross_values)
                             ["ex-confirm"]["disabled"])
-            edit(ugm, cross=".3000", cross_side="Bid")
+            edit(ugm, cross=".3000")
             render(client=ugm)
-            self.assertEqual(state["ex-grid.rowData"][0]["cross"], "0.3000")
+            row = state["ex-grid.rowData"][0]
+            self.assertEqual(row["cross"], "0.3000")
+            self.assertFalse(row["ready"])
+            self.assertFalse(dispatch("ex-confirm.disabled", "ex-grid.eventData", ugm, **{
+                "ex-grid.eventData": {"data": {key: row[key] for key in ("id", "state", "version")}},
+            })["ex-confirm"]["disabled"])
             dispatch("ex-note.value", "ex-grid.selectedRows", ugm)
-            perform("ex-confirm.n_clicks", ugm, **{"ex-note.value": "Final Cross note"})
+            perform("ex-confirm.n_clicks", ugm, **{
+                "ex-note.value": "Final Cross note",
+                "ex-confirm-request.data": {"open": state["ex-context.data"]["open"], "stage": "3",
+                                            "rows": [{"id": row["id"], "version": row["version"], "edits": {"cross_side": "Bid"}}]},
+            })
             render(client=ugm)
             self.assertEqual(state["ex-step.value"], "4")
-            self.assertEqual(state["ex-grid.rowData"][0]["revenue"], "10180.00")
+            self.assertEqual(state["ex-grid.rowData"][0]["revenue"], "5090.00")
             self.assertEqual(state["ex-grid.rowData"][0]["account"], "000012")
             history = dispatch("ex-identity.children", "ex-revision.data", ugm)
             history_text = json.dumps(history["ex-history"]["children"], ensure_ascii=False)
@@ -387,6 +408,7 @@ class RFQAITests(unittest.TestCase):
                 allocations = json.loads(conn.execute("SELECT ALLOCATIONS_JSON FROM TRADES_OPC WHERE RFQ_ID=9901").fetchone()[0])
             self.assertEqual(allocations[0]["step_notes"]["AWAITING_INSTRUCTIONS"], "Account instructions")
             self.assertEqual(allocations[0]["step_notes"]["AWAITING_DELTA"], "Delta execution note")
+            self.assertIs(allocations[0]["cross_delta_with_mm"], True)
             self.assertEqual([e["action"] for e in events[1:]], [
                 "Instructions sent to UGM", "Delta finalized", "Final terms confirmed", "Cross confirmed",
             ])
@@ -394,8 +416,8 @@ class RFQAITests(unittest.TestCase):
             history_rows = history["ex-history"]["children"]["props"]["children"]
             self.assertEqual(len(history_rows), 4)
             for line, (start, end, event, values) in zip(history_rows, (
-                ("Accounts", "Delta", "Instructions sent to UGM", "Size 100,000"),
-                ("Delta", "Structure", "Delta finalized", "Delta executed 1"),
+                ("Accounts", "Delta", "Instructions sent to UGM", "Requested size 100,000"),
+                ("Delta", "Structure", "Delta finalized", "Delta executed 21,000"),
                 ("Structure", "Cross", "Final terms confirmed", "MM premium 0.4018 Bid"),
                 ("Cross", "Summary", "Cross confirmed", "Cross 0.3000 Bid"),
             )):
@@ -405,10 +427,11 @@ class RFQAITests(unittest.TestCase):
                 self.assertIn(values, details["props"]["children"])
                 self.assertTrue(metadata["props"]["children"][0].endswith(" · "))
             detail = dispatch("ex-detail.children", "ex-grid.selectedRows")
-            self.assertEqual(detail["ex-final-draft"]["data"]["executionTerms"]["executed"], "1")
+            self.assertEqual(detail["ex-final-draft"]["data"]["executionTerms"]["executed"], "21000")
+            self.assertEqual(detail["ex-final-draft"]["data"]["size"], "50000")
             self.assertEqual(state["ex-detail-select.data"],
                              [{"label": "000012", "value": state["ex-grid.rowData"][0]["id"]}])
-            self.assertNotIn("10.180,00", state["ex-copy-grid.content"])
+            self.assertNotIn("5.090,00", state["ex-copy-grid.content"])
             self.assertNotIn("MM Premium", state["ex-copy-grid.content"])
             self.assertNotIn("Allocation ", str(detail["ex-detail"]["children"]))
             self.assertNotIn("Gross Revenue", str(detail["ex-detail"]["children"]))
@@ -423,8 +446,8 @@ class RFQAITests(unittest.TestCase):
             all_rows = render(client=ugm)
             self.assertEqual(all_rows["ex-grid"]["dashGridOptions"]["domLayout"], "autoHeight")
             self.assertNotIn("height", all_rows["ex-grid"]["style"])
-            self.assertNotIn("10,180.00", json.dumps(all_rows["ex-kpis"]["children"]))
-            self.assertIn("10,180.00", json.dumps(all_rows["ex-revenue"]["children"]))
+            self.assertNotIn("5,090.00", json.dumps(all_rows["ex-kpis"]["children"]))
+            self.assertIn("5,090.00", json.dumps(all_rows["ex-revenue"]["children"]))
             self.assertEqual(all_rows["ex-grid"]["columnDefs"][-1]["cellRendererParams"],
                              {"returnTo": "Cross", "completedOnly": True})
             dispatch("ex-note.value", "ex-grid.selectedRows", ugm)
@@ -518,6 +541,7 @@ class RFQAITests(unittest.TestCase):
                 self.assertEqual([(leg["direction"], leg["strike"], leg["solve_group"]) for leg in legs],
                                  [("Sell" if short else "Buy", strike, None), ("Buy" if short else "Sell", strike, None)])
                 self.assertTrue(all(leg["ratio"] == 100 and leg["maturity"] == "2027-04-19" for leg in legs))
+                self.assertEqual(result["dp-draft"]["data"]["data"]["general_maturity"], "2027-04-19")
 
             financial = extract("TEST4 Ref @50.30 Size 30m BRL Venc 19-Abr-27 C fwd xxx Solve strike 5bps bid",
                                 forward(size=30000000, size_unit="Financial"))
@@ -557,13 +581,36 @@ class RFQAITests(unittest.TestCase):
                 return self.dispatch("dp-saved-records.data", template,
                                      ["dp-quote-revision.data"])["dp-saved-records"]["data"]
 
-            def open_quote(maker):
+            def open_quote(maker, mode=None, identifier=rfq_id):
                 return self.dispatch("dp-quote-context.data", {
                     **template, "dp-saved-records.data": saved_records(),
-                    "rfq-grid.cellRendererData": {"value": {"action": "quote", "id": rfq_id, "maker": maker}},
+                    "rfq-grid.cellRendererData": {"value": {"action": "quote", "id": identifier, "maker": maker, "mode": mode}},
                 }, ["rfq-grid.cellRendererData"])
+
+            share = self.dispatch("dp-share-context.data", {
+                **template, "rfq-grid.cellRendererData": {"value": {"action": "share", "id": rfq_id}},
+            }, ["rfq-grid.cellRendererData"])
+            self.assertTrue(share["dp-share-modal"]["opened"])
+            self.assertIn("Please quote shared strike", share["dp-share-text"]["children"])
+            self.assertIn("dp-preview-table", json.dumps(share["dp-share-preview"]["children"]))
+            self.assertTrue({"Shared Maker", "Second Maker"} <=
+                            {option["value"] for option in share["dp-share-makers"]["options"]})
+            share_context = share["dp-share-context"]["data"]
+            marked_at = datetime.fromisoformat(share_context["opened_at"]).isoformat(timespec="milliseconds")
+            self.dispatch("dp-share-context.data", {
+                **template, "dp-share-modal.opened": False, "dp-share-context.data": share_context,
+                "dp-share-makers.value": ["Shared Maker"],
+                "dp-share-selection-times.data": {"opened_at": share_context["opened_at"], "times": {"Shared Maker": marked_at}},
+            }, ["dp-share-modal.opened"])
+            grid_row = ui.grid_rows(saved_records())[0]
+            self.assertEqual(grid_row["mm_Shared Maker"], {"received_rfq": True})
+            self.assertEqual(grid_row["mm_Second Maker"], {"received_rfq": False})
+            for role in ("APS", "GWM", "trader", "master"):
+                role_rows, _ = ui.show_grid(saved_records(), True, [], {"role": role})
+                self.assertEqual(role_rows[0]["mm_Shared Maker"].get("received_rfq"),
+                                 True if role in ("trader", "master") else None)
             def capture(value, maker="Shared Maker", best=False, status="ACTIVE", commentary=None, quote_unit="Percentage",
-                        **execution_terms):
+                        delta=42):
                 opened = open_quote(maker)
                 self.assertTrue(opened["dp-quote-modal"]["opened"])
                 self.assertIn("dp-preview-table", json.dumps(opened["dp-quote-preview"]["children"]))
@@ -571,13 +618,23 @@ class RFQAITests(unittest.TestCase):
                 return self.dispatch("dp-quote-revision.data", {
                     **template, "dp-quote-context.data": opened["dp-quote-context"]["data"], "dp-quote-save.n_clicks": 1,
                     "dp-quote-status.value": status, "dp-quote-value.value": value, "dp-quote-unit.value": quote_unit,
-                    "dp-quote-delta.value": 42, "dp-quote-delta-unit.value": "Percentage", "dp-quote-best.checked": best,
+                    "dp-quote-delta.value": delta, "dp-quote-delta-unit.value": "Percentage", "dp-quote-best.checked": best,
                     "dp-quote-commentary.value": commentary,
-                    **{f"dp-quote-{key}.value": term for key, term in execution_terms.items()},
                 }, ["dp-quote-save.n_clicks"])
 
-            self.assertIn("saved", capture("101.21", best=True)["dp-grid-message"]["children"])
-            second_quote = open_quote("Second Maker")
+            first_save = capture("101.21", best=True, commentary="First maker only.")
+            self.assertIn("saved", first_save["dp-grid-message"]["children"])
+            self.assertFalse(first_save["dp-quote-modal"]["opened"])
+            first_stored = saved_records()[0]["quotes"]["Shared Maker"]
+            self.assertEqual((first_stored["value"], first_stored["delta"]), ("101.21", "42"))
+            self.assertNotIn("solve_treatment", first_stored)
+            self.assertNotIn("Quote execution terms", str(ui.quote_editor_layout()))
+            second_quote = open_quote("Second Maker", "new")
+            self.assertEqual(second_quote["dp-quote-value"]["value"], "")
+            self.assertEqual(second_quote["dp-quote-delta"]["value"], "")
+            self.assertEqual(second_quote["dp-quote-side"]["value"], "")
+            self.assertEqual(second_quote["dp-quote-commentary"]["value"], "")
+            self.assertFalse(second_quote["dp-quote-best"]["checked"])
             self.assertEqual(second_quote["dp-quote-unit"]["value"], "Percentage")
             context = second_quote["dp-quote-context"]["data"]
             for selection, expected_highlight in (("Percentage", "false"), ("Nominal", "true")):
@@ -587,11 +644,47 @@ class RFQAITests(unittest.TestCase):
                 self.assertEqual(difference["dp-quote-unit-field"]["data-mismatch"], expected_highlight)
                 if selection == "Nominal":
                     self.assertIn("asked for %", difference["dp-quote-unit-warning"]["children"])
-            capture("51.1", "Second Maker", quote_unit="Nominal")
+            capture("51.1", "Second Maker", quote_unit="Nominal", delta="")
             self.assertTrue(saved_records()[0]["quotes"]["Shared Maker"]["best"])
             stored_override = saved_records()[0]["quotes"]["Second Maker"]
             self.assertEqual((stored_override["unit"], stored_override["value"]), ("Nominal", "51.1"))
+            self.assertIsNone(stored_override["delta"])
             self.assertEqual(open_quote("Second Maker")["dp-quote-unit"]["value"], "Nominal")
+            existing = open_quote("Second Maker", "edit")
+            self.assertTrue(existing["dp-quote-modal"]["title"].startswith("Edit Quote"))
+            self.assertEqual(str(existing["dp-quote-value"]["value"]), "51.1")
+            fresh = self.dispatch("dp-quote-context.data", {
+                **template, "dp-saved-records.data": saved_records(), "dp-quote-modal.opened": True,
+                "dp-quote-context.data": existing["dp-quote-context"]["data"], "dp-quote-new.n_clicks": 1,
+            }, ["dp-quote-new.n_clicks"])
+            self.assertTrue(fresh["dp-quote-modal"]["title"].startswith("New Quote"))
+            self.assertEqual(fresh["dp-quote-value"]["value"], "")
+            self.assertEqual(fresh["dp-quote-delta"]["value"], "")
+            self.assertEqual(fresh["dp-quote-unit"]["value"], "Percentage")
+            failed = capture(None, "Second Maker", commentary="Draft comment.")
+            self.assertTrue(failed["dp-quote-error"]["children"])
+            self.assertNotIn("dp-quote-modal", failed)
+            self.assertNotIn("dp-quote-commentary", failed)
+            closed = self.dispatch("dp-quote-context.data", {
+                **template, "dp-quote-modal.opened": False, "dp-quote-context.data": fresh["dp-quote-context"]["data"],
+            }, ["dp-quote-modal.opened"])
+            self.assertIsNone(closed["dp-quote-context"]["data"])
+            self.assertEqual(closed["dp-quote-value"]["value"], "")
+            self.assertEqual(closed["dp-quote-delta"]["value"], "")
+            self.assertEqual(closed["dp-quote-commentary"]["value"], "")
+            self.assertEqual(open_quote("Second Maker", "new")["dp-quote-value"]["value"], "")
+            self.assertEqual(str(open_quote("Shared Maker", "edit")["dp-quote-value"]["value"]), "101.21")
+            with closing(sqlite3.connect(self.db)) as conn, conn:
+                rfq_json, text, created_at = conn.execute(
+                    "SELECT RFQ_JSON, RFQ_STR, DT_INPUT FROM RFQ WHERE RFQ_ID=?", (rfq_id,)
+                ).fetchone()
+                other_id = conn.execute("""
+                    INSERT INTO RFQ (CLASS, TYPE, SEC_NAME, DT_INPUT, FL_ACTIVE, RFQ_JSON, RFQ_STR)
+                    VALUES ('Derivatives', 'Mkt Color', 'TEST4', ?, 1, ?, ?)
+                """, (created_at, rfq_json, text)).lastrowid
+            self.assertEqual(open_quote("Second Maker", "new", other_id)["dp-quote-value"]["value"], "")
+            with closing(sqlite3.connect(self.db)) as conn, conn:
+                conn.execute("DELETE FROM RFQ WHERE RFQ_ID=?", (other_id,))
             capture("101.23", "Second Maker", best=True)
             quotes = saved_records()[0]["quotes"]
             self.assertFalse(quotes["Shared Maker"]["best"])
@@ -599,12 +692,16 @@ class RFQAITests(unittest.TestCase):
             capture(None, "Second Maker", best=True, status="PASS", commentary="Passed for this expiry.")
             quotes = saved_records()[0]["quotes"]
             self.assertEqual(quotes["Second Maker"]["status"], "PASS")
-            self.assertFalse(any(quote["best"] for quote in quotes.values()))
+            self.assertFalse(any(quote.get("best") for quote in quotes.values()))
             self.assertEqual(open_quote("Second Maker")["dp-quote-commentary"]["value"], "Passed for this expiry.")
-            self.assertIn("saved", capture("101.25", best=True, commentary="Confirm size before execution.",
-                                          solve_treatment="Linked", percentage_basis="Linked", target_premium_basis="Linked",
-                                          size="100000")["dp-grid-message"]["children"])
-            self.assertEqual(open_quote("Shared Maker")["dp-quote-solve_treatment"]["value"], "Linked")
+            with closing(sqlite3.connect(self.db)) as conn, conn:
+                payload, = conn.execute("SELECT STR_RESPONSE FROM RFQ WHERE RFQ_ID=?", (rfq_id,)).fetchone()
+                responses = json.loads(payload)
+                saved_quote = next(item["derivative_quote"] for item in responses if item["broker name"] == "Shared Maker")
+                saved_quote.update(solve_treatment="Linked", size="100000")
+                conn.execute("UPDATE RFQ SET STR_RESPONSE=? WHERE RFQ_ID=?", (json.dumps(responses), rfq_id))
+            self.assertIn("saved", capture("101.25", best=True, commentary="Confirm size before execution.")
+                          ["dp-grid-message"]["children"])
             self.assertEqual(open_quote("Shared Maker")["dp-quote-commentary"]["value"], "Confirm size before execution.")
             aps_records = self.dispatch("dp-saved-records.data", {**template, "current-user.data": aps},
                                         ["current-user.data"])["dp-saved-records"]["data"]
@@ -615,9 +712,18 @@ class RFQAITests(unittest.TestCase):
             self.assertNotIn("commentary", rows[0]["mm_Shared Maker"])
             with closing(sqlite3.connect(self.db)) as conn:
                 original, quotes = conn.execute("SELECT RFQ_JSON,STR_RESPONSE FROM RFQ WHERE RFQ_ID=?", (rfq_id,)).fetchone()
-            terms = {entry["broker name"]: entry["derivative_quote"] for entry in json.loads(quotes)}
-            self.assertEqual(len(json.loads(quotes)), 2)
+            entries = {entry["broker name"]: entry for entry in json.loads(quotes)}
+            terms = {maker: entry["derivative_quote"] for maker, entry in entries.items() if "derivative_quote" in entry}
+            self.assertEqual(len(terms), 2)
+            self.assertIs(entries["Shared Maker"]["received_rfq"], True)
+            self.assertEqual(entries["Shared Maker"]["rfq_received_at"], marked_at)
+            self.assertEqual(entries["Shared Maker"]["response_entered_by"], trader["user"])
+            self.assertIs(entries["Second Maker"]["received_rfq"], False)
+            self.assertEqual(entries["Second Maker"]["response_entered_by"], trader["user"])
+            self.assertNotIn("rfq_received_at", entries["Second Maker"])
             self.assertEqual(terms["Shared Maker"]["value"], "101.25")
+            self.assertEqual(terms["Shared Maker"]["solve_treatment"], "Linked")
+            self.assertEqual(terms["Shared Maker"]["size"], "100000")
             self.assertIsNone(terms["Second Maker"]["value"])
             self.assertEqual(terms["Shared Maker"]["commentary"], "Confirm size before execution.")
 
@@ -628,7 +734,7 @@ class RFQAITests(unittest.TestCase):
         })["allocations"][0]
         for step, role, action, updates in (
             (0, aps, "edit", {"account": "0001", "size": "100000"}), (0, aps, "confirm", {}),
-            (1, ugm, "edit", {"executed": "1", "average": "50.42"}), (1, ugm, "confirm", {}),
+            (1, ugm, "edit", {"executed": "42000", "average": "50.42"}), (1, ugm, "confirm", {}),
             (2, ugm, "confirm", {}), (3, aps, "edit", {"cross": "0"}), (3, aps, "confirm", {}),
         ):
             state = workflow.apply(self.db, rfq_id, role, action, step=step, versions={row["id"]: row["version"]},
@@ -678,7 +784,11 @@ class RFQAITests(unittest.TestCase):
                 "current-user.data": {"key_id": 9001, "user": "GWM Test User", "role": "gwm"},
             }, ["current-user.data", "rfq-tabs.value"])
             grid = response["rfq-grid"]
-            columns = grid["columnDefs"]
+            groups = grid["columnDefs"]
+            self.assertEqual([group["headerName"] for group in groups],
+                             ["RFQ Information", "Market Maker Quotations"])
+            self.assertEqual([col["field"] for col in groups[1]["children"]], ["best_quote"])
+            columns = [col for group in groups for col in group["children"]]
             quotes = [col for col in columns if col.get("cellRenderer") == "RfqQuoteCell"]
             self.assertEqual(len(quotes), 1)
             self.assertEqual(quotes[0]["headerName"], "Best")
@@ -700,11 +810,13 @@ class RFQAITests(unittest.TestCase):
                 "rfq-tabs.value": "sovereign", "rfq-active-switch.checked": True,
                 "current-user.data": {"user": "Trader", "role": role},
             }, ["current-user.data"])
-            fields = {col["field"] for col in response["rfq-grid"]["columnDefs"]}
+            groups = response["rfq-grid"]["columnDefs"]
+            fields = {col["field"] for group in groups for col in group["children"]}
+            self.assertTrue(all(col["editable"] for col in groups[1]["children"]))
             self.assertIn(self.page._counterparty_slug("Test Broker"), fields)
             self.assertIn(self.page._counterparty_slug("Other Broker"), fields)
             self.assertNotIn("best_quote", fields)
-            actions = next(col for col in response["rfq-grid"]["columnDefs"]
+            actions = next(col for col in response["rfq-grid"]["columnDefs"][0]["children"]
                            if col.get("field") == "actions")
             self.assertFalse(actions["cellRendererParams"]["mktColorOnly"])
         logged_out = self.dispatch("rfq-grid.rowData", {"current-user.data": None}, ["current-user.data"])
@@ -719,7 +831,7 @@ class RFQAITests(unittest.TestCase):
             "current-user.data": {"role": "master", "user": "Someone else"},
         }, ["rfq-tabs.value"])
         self.assertTrue(all(not key.startswith("cp_") for row in response["rfq-grid"]["rowData"] for key in row))
-        self.assertIn("best_quote", {col["field"] for col in response["rfq-grid"]["columnDefs"]})
+        self.assertEqual([col["field"] for col in response["rfq-grid"]["columnDefs"][1]["children"]], ["best_quote"])
 
     def test_gwm_best_quotes_also_apply_to_closed_rfqs(self):
         self.seed_profile_quotes()
@@ -729,6 +841,26 @@ class RFQAITests(unittest.TestCase):
         }, ["rfq-active-switch.checked"])
         self.assertEqual([row["rfq_id"] for row in response["rfq-grid"]["rowData"]], [506])
         self.assertEqual(response["rfq-grid"]["rowData"][0]["best_quote"], "6.40|10:02")
+
+    def test_closed_bond_quotes_are_read_only_even_with_an_active_grid_edit_event(self):
+        self.seed_profile_quotes()
+        with self.client.session_transaction() as session:
+            session["user_key_id"] = 9002
+        for tab in ("sovereign", "corporate"):
+            response = self.dispatch("rfq-grid.rowData", {
+                "rfq-tabs.value": tab, "rfq-active-switch.checked": False,
+            }, ["rfq-active-switch.checked"])
+            self.assertTrue(all(not col["editable"] for col in response["rfq-grid"]["columnDefs"][1]["children"]))
+
+        with closing(sqlite3.connect(self.db)) as conn:
+            before = conn.execute("SELECT STR_RESPONSE FROM RFQ WHERE RFQ_ID=506").fetchone()[0]
+        self.dispatch("rfq-error-notification.message", {
+            "rfq-grid.cellValueChanged": {"colId": self.page._counterparty_slug("Test Broker"),
+                                          "data": {"rfq_id": 506}, "newValue": "7.50|10:45"},
+            "rfq-active-switch.checked": True,
+        }, ["rfq-grid.cellValueChanged"], expected_status=204)
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT STR_RESPONSE FROM RFQ WHERE RFQ_ID=506").fetchone()[0], before)
 
     def test_gwm_cannot_edit_counterparty_quotes_with_a_direct_callback(self):
         self.seed_profile_quotes()
@@ -743,6 +875,119 @@ class RFQAITests(unittest.TestCase):
         }, ["rfq-grid.cellValueChanged"], expected_status=204)
         with closing(sqlite3.connect(self.db)) as conn:
             self.assertEqual(conn.execute("SELECT STR_RESPONSE FROM RFQ WHERE RFQ_ID=501").fetchone()[0], before)
+
+    def open_corporate_quote(self, rfq_id=503, maker="Test Broker", *, expected_status=200):
+        return self.dispatch("rfq-corporate-quote-context.data", {
+            "rfq-grid.cellRendererData": {"value": {"action": "corporate-quote", "rfq_id": rfq_id, "maker": maker}},
+            "rfq-tabs.value": "corporate", "rfq-active-switch.checked": True,
+        }, ["rfq-grid.cellRendererData"], expected_status=expected_status)
+
+    def save_corporate_quote(self, context, *, status="quote", value="7.25%", amount="", unit="quantity"):
+        return self.dispatch("rfq-corporate-quote-modal.opened", {
+            "rfq-corporate-quote-save.n_clicks": 1, "rfq-corporate-quote-context.data": context,
+            "rfq-corporate-quote-status.value": status, "rfq-corporate-quote-value.value": value,
+            "rfq-corporate-quote-size.value": amount, "rfq-corporate-quote-unit.value": unit,
+            "rfq-tabs.value": "corporate", "rfq-active-switch.checked": True,
+        }, ["rfq-corporate-quote-save.n_clicks"])
+
+    def test_corporate_quote_modal_persists_full_and_partial_sizes_and_passes(self):
+        self.seed_profile_quotes()
+        with self.client.session_transaction() as session:
+            session["user_key_id"] = 9002
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE RFQ SET STR_RESPONSE=replace(STR_RESPONSE, '2026-11-10', '2000-01-01') WHERE CLASS='Corporate Bond'")
+            conn.execute("UPDATE RFQ SET QTY=NULL, VOLUME=1000000 WHERE RFQ_ID=504")
+
+        def stored(rfq_id):
+            with closing(sqlite3.connect(self.db)) as conn:
+                payload, = conn.execute("SELECT STR_RESPONSE FROM RFQ WHERE RFQ_ID=?", (rfq_id,)).fetchone()
+            return [entry for entry in json.loads(payload) if entry["broker name"] == "Test Broker"]
+
+        for rfq_id, unit, amount in [(503, "quantity", 10), (504, "financial", 1000000)]:
+            opened = self.open_corporate_quote(rfq_id)
+            self.assertTrue(opened["rfq-corporate-quote-modal"]["opened"])
+            self.assertEqual(opened["rfq-corporate-quote-unit"]["value"], unit)
+            self.assertEqual(opened["rfq-corporate-quote-size"]["value"], "")
+            context = opened["rfq-corporate-quote-context"]["data"]
+            self.assertFalse(self.save_corporate_quote(context)["rfq-corporate-quote-modal"]["opened"])
+            self.assertIn({"unit": unit, "value": amount, "full_trade": True},
+                          [entry.get("quote_size") for entry in stored(rfq_id)])
+
+        context = self.open_corporate_quote()["rfq-corporate-quote-context"]["data"]
+        invalid = self.save_corporate_quote(context, amount=1.5)
+        self.assertIn("whole quantity", invalid["rfq-corporate-quote-error"]["children"])
+        self.save_corporate_quote(context, amount=5)
+        partial = self.open_corporate_quote()
+        self.assertEqual(partial["rfq-corporate-quote-size"]["value"], 5)
+        self.assertEqual(partial["rfq-corporate-quote-unit"]["value"], "quantity")
+
+        context = partial["rfq-corporate-quote-context"]["data"]
+        self.save_corporate_quote(context, value="7.30%", amount=25000.50, unit="financial")
+        reopened = self.open_corporate_quote()
+        self.assertEqual(reopened["rfq-corporate-quote-value"]["value"], "7.30%")
+        self.assertEqual(reopened["rfq-corporate-quote-size"]["value"], 25000.50)
+        self.assertEqual(reopened["rfq-corporate-quote-unit"]["value"], "financial")
+        rejected = self.save_corporate_quote(context, status="pass")
+        self.assertIn("response changed", rejected["rfq-corporate-quote-error"]["children"])
+
+        rows = self.page.load_rfq_rows("Corporate Bond", ["Other Broker", "Test Broker"], best_only=True)
+        row = next(row for row in rows if row["rfq_id"] == 503)
+        self.assertEqual(row["quote_sizes"], {"best_quote": "BRL 25k"})
+        self.assertTrue(row["best_quote"].startswith("7.30%|"))
+        self.save_corporate_quote(reopened["rfq-corporate-quote-context"]["data"], status="pass", amount=10)
+        self.assertTrue(any(entry["broker_response"] == "Pass" and "quote_size" not in entry for entry in stored(503)))
+        self.assertEqual(self.open_corporate_quote()["rfq-corporate-quote-status"]["value"], "pass")
+
+    def test_corporate_grid_shows_security_index_and_compact_financial_quote_sizes(self):
+        self.seed_profile_quotes()
+        financial_sizes = [(503, 200.25, "BRL 200"), (504, 500000, "BRL 500k"), (507, 1000000, "BRL 1m")]
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE RFQ SET SEC_NAME='TEST11' WHERE RFQ_ID=503")
+            conn.execute("INSERT INTO RFQ (RFQ_ID, CLASS, FL_ACTIVE) VALUES (507, 'Corporate Bond', 1)")
+            for rfq_id, amount, _ in financial_sizes:
+                payload = json.dumps([{"broker name": "Test Broker", "broker_response": "4",
+                                       "quote_size": {"unit": "financial", "value": amount}}])
+                conn.execute("UPDATE RFQ SET STR_RESPONSE=? WHERE RFQ_ID=?", (payload, rfq_id))
+
+        rows, columns = self.page.load_rfq_grid_view("corporate", True, {"role": "trader", "user": "Trader"})
+        info_columns = {column["field"]: column for column in columns[0]["children"]}
+        fields = list(info_columns)
+        self.assertEqual(fields[fields.index("security") + 1], "security_index")
+        self.assertNotIn("trader", info_columns)
+        self.assertEqual(info_columns["quantity"]["width"], 70)
+        self.assertEqual(info_columns["client_limit"]["width"], 64)
+        quote_field = self.page._counterparty_slug("Test Broker")
+        rows = {row["rfq_id"]: row for row in rows}
+        self.assertEqual(rows[503]["security_index"], "CDI")
+        self.assertEqual(rows[504]["security_index"], "--")
+        for rfq_id, _, label in financial_sizes:
+            self.assertEqual(rows[rfq_id]["quote_sizes"][quote_field], label)
+            self.assertEqual(rows[rfq_id][quote_field], "4")
+
+    def test_corporate_quote_modal_enforces_profile_maker_and_active_rfq(self):
+        self.seed_profile_quotes()
+        with self.client.session_transaction() as session:
+            session["user_key_id"] = 9002
+        context = self.open_corporate_quote()["rfq-corporate-quote-context"]["data"]
+        self.open_corporate_quote(501, expected_status=204)
+        self.open_corporate_quote(maker="Inactive Broker", expected_status=204)
+        self.dispatch("rfq-error-notification.message", {
+            "rfq-grid.cellValueChanged": {"colId": self.page._counterparty_slug("Test Broker"),
+                                          "data": {"rfq_id": 503}, "newValue": "7.50|10:45"},
+            "rfq-active-switch.checked": True,
+        }, ["rfq-grid.cellValueChanged"], expected_status=204)
+        with self.client.session_transaction() as session:
+            session["user_key_id"] = 9001
+        self.open_corporate_quote(expected_status=204)
+        rejected = self.save_corporate_quote(context)
+        self.assertIn("cannot edit", rejected["rfq-corporate-quote-error"]["children"])
+        with self.client.session_transaction() as session:
+            session["user_key_id"] = 9002
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE RFQ SET FL_ACTIVE=0 WHERE RFQ_ID=503")
+        self.open_corporate_quote(expected_status=204)
+        rejected = self.save_corporate_quote(context)
+        self.assertIn("no longer available", rejected["rfq-corporate-quote-error"]["children"])
 
     def test_gwm_can_create_rfq_with_authenticated_requester(self):
         with self.client.session_transaction() as session:
@@ -768,7 +1013,8 @@ class RFQAITests(unittest.TestCase):
     def test_initial_layout_contains_no_quote_data_or_counterparty_names(self):
         grid = self.page.rfq_components()["rfq-grid"]
         self.assertEqual(grid.rowData, [])
-        self.assertFalse(any(col["field"].startswith("cp_") for col in grid.columnDefs))
+        self.assertEqual([group["headerName"] for group in grid.columnDefs], ["RFQ Information"])
+        self.assertFalse(any(col["field"].startswith("cp_") for col in grid.columnDefs[0]["children"]))
 
     def test_each_row_contains_ready_to_copy_text_for_the_browser_click(self):
         self.seed_profile_quotes()
@@ -814,7 +1060,7 @@ class RFQAITests(unittest.TestCase):
                     "rfq-tabs.value": tab, "rfq-active-switch.checked": True,
                     "current-user.data": {"user": "Forged User", "role": "master"},
                 }, ["rfq-tabs.value"])
-                actions = next(col for col in response["rfq-grid"]["columnDefs"]
+                actions = next(col for col in response["rfq-grid"]["columnDefs"][0]["children"]
                                if col.get("field") == "actions")
                 self.assertTrue(actions["cellRendererParams"]["mktColorOnly"])
 
@@ -860,6 +1106,125 @@ class RFQAITests(unittest.TestCase):
             return chat_completion(json.dumps({"rfq_text": message}))
 
         sdk.chat.completions.create.side_effect = reply
+
+    def test_archive_exposes_sao_paulo_date_groups_for_each_asset_class(self):
+        from services import derivatives_prototype as ui
+        from services.derivatives_rfq_state import LOCAL_TZ
+
+        with self.client.session_transaction() as session:
+            session["user_key_id"] = 9002
+        values = {"current-user.data": {"key_id": 9002}, "rfq-active-switch.checked": False}
+        today = datetime.now(LOCAL_TZ).isoformat()
+        asset_classes = {"sovereign": "Sovereign Bond", "corporate": "Corporate Bond", "derivatives": "Derivatives"}
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.executemany("""
+                INSERT INTO RFQ (CLASS, TYPE, SEC_NAME, DT_INPUT, FL_ACTIVE)
+                VALUES (?, 'Mkt Color', 'TEST', ?, ?)
+            """, [(asset, stamp, active) for asset in asset_classes.values() for stamp, active in [
+                ("2024-07-03T02:00:00+00:00", 0),
+                ("2024-07-02T18:00:00-03:00", 0),
+                ("2024-07-02T02:00:00+00:00", 0),
+                (today, 1),
+            ]])
+        for tab in asset_classes:
+            tab_values = {**values, "rfq-tabs.value": tab}
+            with self.subTest(tab=tab), patch.object(ui, "DATABASE_PATH", self.db):
+                if tab == "derivatives":
+                    saved = self.dispatch("dp-saved-records.data", tab_values,
+                                          ["rfq-tabs.value"])["dp-saved-records"]["data"]
+                    tab_values["dp-saved-records.data"] = saved
+                archive = self.dispatch("rfq-grid.rowData", tab_values, ["rfq-tabs.value"])["rfq-grid"]["rowData"]
+                self.assertEqual([row["rfq_archive_day"] for row in archive], ["2024-07-02", "2024-07-02", "2024-07-01"])
+                active = self.dispatch("rfq-grid.rowData", {**tab_values, "rfq-active-switch.checked": True},
+                                       ["rfq-active-switch.checked"])["rfq-grid"]["rowData"]
+                self.assertEqual(len(active), 1)
+                self.assertNotIn("rfq_archive_day", active[0])
+
+    def test_archived_derivative_rfq_can_be_refreshed_across_sao_paulo_dates(self):
+        from services import derivatives_prototype as ui
+        from services.derivatives_rfq_state import LOCAL_TZ
+        from services.derivatives_strategy import economic_terms, unpack_strategy
+        from test_derivatives_execution import terms
+
+        now = datetime(2026, 12, 8, 0, 3, tzinfo=LOCAL_TZ)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            strategy = unpack_strategy(terms(), saved=True)
+            original = {"result": {**economic_terms(strategy), "classification": TEST_CLASSIFICATION}, "concerns": []}
+            for identifier, asset, created in ((108, "Derivatives", "2026-12-08T02:59:00+00:00"),
+                                               (109, "Derivatives", "2026-12-08T03:01:00+00:00"),
+                                               (110, "Sovereign Bond", "2026-12-07T12:00:00")):
+                conn.execute("""
+                    INSERT INTO RFQ (RFQ_ID, CLASS, TYPE, DT_INPUT, SEC_NAME, DT_MATURITY, QTY, FL_ACTIVE, RFQ_JSON, STR_RESPONSE)
+                    VALUES (?, ?, 'Mkt Color', ?, 'PETR4', '2027-03-19', 250000, 1, ?, '[]')
+                """, (identifier, asset, created, json.dumps(original)))
+            conn.execute("""
+                INSERT INTO TRADES_OPC
+                    (EXECUTION_ID, RFQ_ID, ORIGINAL_RFQ_JSON, ACCEPTED_QUOTE_JSON, ALLOCATIONS_JSON, EVENTS_JSON, VERSION)
+                VALUES (1, 108, '{}', '{}', '[{"state":"COMPLETED"}]', '[]', 1)
+            """)
+
+        values = {"rfq-tabs.value": "derivatives", "current-user.data": {"user": "APS Test", "role": "APS"}}
+        service, sdk = self.sdk_service(TEST_CLASSIFICATION)
+        self.mock_derivative_submission(sdk, "PETR4 · Please quote structure premium.")
+        with patch.object(ui, "DATABASE_PATH", self.db), patch.object(ui, "datetime", wraps=datetime) as clock, \
+             patch.object(ui, "OpenAIService", return_value=service):
+            clock.now.return_value = now
+            day = self.dispatch("dp-archive-day.data", {**values, "dp-archive-day.data": "2026-12-07"},
+                                ["rfq-live-interval.n_intervals"])["dp-archive-day"]["data"]
+            self.assertEqual(day, "2026-12-08")
+            saved = self.dispatch("dp-saved-records.data", {**values, "dp-archive-day.data": day},
+                                  ["dp-archive-day.data"])["dp-saved-records"]["data"]
+            for show_active, identifier in ((True, 109), (False, 108)):
+                grid = self.dispatch("rfq-grid.rowData", {
+                    **values, "dp-saved-records.data": saved, "rfq-active-switch.checked": show_active,
+                }, ["dp-saved-records.data"])["rfq-grid"]["rowData"]
+                self.assertEqual([(row["id"], row["can_renew"]) for row in grid], [(identifier, not show_active)])
+
+            def open_renewal(identifier, status=200):
+                return self.dispatch("dp-renew-source.data", {
+                    **values, "rfq-grid.cellRendererData": {"value": {"action": "renew", "id": identifier}},
+                }, ["rfq-grid.cellRendererData"], expected_status=status)
+
+            def submit_renewal(source, reference):
+                return self.dispatch("dp-renew-modal.opened@", {
+                    **values, "dp-renew-submit.n_clicks": 1, "dp-renew-source.data": source,
+                    "dp-renew-reference.value": reference,
+                }, ["dp-renew-submit.n_clicks"])
+
+            open_renewal(109, 204)
+            self.assertEqual(open_renewal(108)["dp-renew-reference"]["value"], strategy["reference"])
+            self.assertIn("positive reference", submit_renewal(108, -1)["dp-renew-error"]["children"])
+            self.assertIn("108-v2", submit_renewal(108, 41.25)["dp-create-status"]["children"])
+            with closing(sqlite3.connect(self.db)) as conn:
+                second, = conn.execute("SELECT RFQ_ID FROM RFQ WHERE RFQ_ROOT_ID=108 AND RFQ_VERSION=2").fetchone()
+            saved = self.dispatch("dp-saved-records.data", values, ["dp-create-status.children"])["dp-saved-records"]["data"]
+            grid = self.dispatch("rfq-grid.rowData", {
+                **values, "dp-saved-records.data": saved, "rfq-active-switch.checked": True,
+            }, ["dp-saved-records.data"])["rfq-grid"]
+            id_field = grid["columnDefs"][0]["children"][0]["field"]
+            refreshed_row = next(row for row in grid["rowData"] if row["rfq_id"] == second)
+            self.assertEqual(refreshed_row[id_field], "108-v2")
+            open_renewal(second, 204)
+            clock.now.return_value = now.replace(day=9)
+            self.assertEqual(open_renewal(second)["dp-renew-reference"]["value"], 41.25)
+            self.assertIn("108-v3", submit_renewal(second, 42.5)["dp-create-status"]["children"])
+
+        self.assertEqual(sdk.chat.completions.create.call_count, 2)
+        with closing(sqlite3.connect(self.db)) as conn:
+            rows = conn.execute("""
+                SELECT RFQ_VERSION, RFQ_JSON, STR_RESPONSE, RFQ_STR, REQUESTER
+                FROM RFQ WHERE RFQ_ROOT_ID=108 ORDER BY RFQ_VERSION
+            """).fetchall()
+            for (version, payload, responses, text, requester), reference in zip(rows, (41.25, 42.5)):
+                self.assertEqual(json.loads(payload), {**original, "result": {**original["result"], "reference": reference}})
+                self.assertIsNone(responses)
+                self.assertTrue(text.startswith(f"#RFQ-ID-0108-v{version}#\n"))
+                self.assertEqual(requester, "APS Test")
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(conn.execute("SELECT RFQ_ID, FL_ACTIVE FROM RFQ WHERE RFQ_ID IN (108, 109, 110) ORDER BY RFQ_ID").fetchall(),
+                             [(108, 0), (109, 1), (110, 1)])
+            self.assertEqual(conn.execute("SELECT RFQ_ID, ALLOCATIONS_JSON FROM TRADES_OPC").fetchall(),
+                             [(108, '[{"state":"COMPLETED"}]')])
 
     def test_create_derivative_rfq_persists_authenticated_summary_and_reloads_grid(self):
         from services import derivatives_prototype
@@ -924,6 +1289,83 @@ class RFQAITests(unittest.TestCase):
         self.assertEqual([row["rfq_id"] for row in grid if row["persisted"]], [rows[1][0], rows[0][0]])
         self.assertEqual([row["rfq_text"] for row in grid], [rows[1][-1], rows[0][-1]])
 
+    def test_derivative_operational_fields_and_inherited_maturity(self):
+        from services import derivatives_prototype as ui
+        from services.derivatives_rfq_state import blank, leg
+        from services.rfq_metrics import LOCAL_TZ
+
+        with self.client.session_transaction() as session:
+            session["user_key_id"] = 9002
+        values = {"rfq-tabs.value": "derivatives", "current-user.data": {"key_id": 9002}}
+        service, sdk = self.sdk_service(TEST_CLASSIFICATION)
+        self.mock_derivative_submission(sdk, "PETR4 · Please quote this strategy.")
+        draft = blank()
+        draft.update(underlying="PETR4", size=5000, legs=[leg(strike=100)], general_maturity="2028-08-18")
+        with patch.object(ui, "DATABASE_PATH", self.db), patch.object(ui, "OpenAIService", return_value=service):
+            added = self.dispatch("dp-draft.data", {
+                **values, "dp-draft.data": {"mode": "CREATE", "data": draft}, "dp-add.n_clicks": 1,
+            }, ["dp-add.n_clicks"])["dp-draft"]["data"]["data"]
+            self.assertEqual(added["legs"][-1]["maturity"], "2028-08-18")
+            today = datetime.now(LOCAL_TZ).date().isoformat()
+            for priority, deadline in [(None, ""), ("High", "23:59"), ("Urgent", "00:00")]:
+                if priority is not None:
+                    added["priority"] = priority
+                added["quote_deadline"] = deadline
+                created = self.dispatch("dp-modal.opened@", {
+                    **values, "dp-create.n_clicks": 1, "dp-draft.data": {"mode": "CREATE", "data": added},
+                }, ["dp-create.n_clicks"])
+                self.assertFalse(created["dp-modal"]["opened"])
+            with closing(sqlite3.connect(self.db)) as conn, conn:
+                rows = conn.execute("""
+                    SELECT RFQ_ID, RFQ_PRIORITY, RFQ_DEADLINE, RFQ_JSON, RFQ_STR FROM RFQ ORDER BY RFQ_ID
+                """).fetchall()
+                self.assertEqual([row[1:3] for row in rows],
+                                 [("Normal", None), ("High", today + "T23:59-03:00"), ("Urgent", today + "T00:00-03:00")])
+                for _, _, _, payload, maker_text in rows:
+                    strategy = json.loads(payload)["result"]
+                    self.assertNotIn("general_maturity", strategy)
+                    self.assertNotIn("priority", strategy)
+                    self.assertTrue(all(leg["maturity"] == "2028-08-18" for leg in strategy["legs"]))
+                    self.assertIn("Please quote this strategy.", maker_text)
+                conn.execute("UPDATE RFQ SET RFQ_PRIORITY=NULL WHERE RFQ_ID=?", (rows[0][0],))
+                conn.execute("INSERT INTO RFQ_COUNTERPARTY VALUES ('Derivative', 'Timer Test Maker', 1)")
+            saved = self.dispatch("dp-saved-records.data", values, ["rfq-tabs.value"])["dp-saved-records"]["data"]
+            oldest = next(row for row in saved if row["id"] == rows[0][0])
+            self.assertEqual(oldest["priority"], "Normal")
+            self.assertEqual(oldest["general_maturity"], "2028-08-18")
+            identifier = rows[-1][0]
+            updated = self.dispatch("dp-priority-revision.data", {
+                **values, "rfq-grid.cellValueChanged": [{"colId": "priority", "newValue": "High", "data": {"rfq_id": identifier}}],
+            }, ["rfq-grid.cellValueChanged"])
+            saved = self.dispatch("dp-saved-records.data", {
+                **values, "dp-priority-revision.data": updated["dp-priority-revision"]["data"],
+            }, ["dp-priority-revision.data"])["dp-saved-records"]["data"]
+            self.assertEqual(next(row["priority"] for row in saved if row["id"] == identifier), "High")
+            quote = self.dispatch("dp-quote-context.data", {
+                **values, "dp-saved-records.data": saved,
+                "rfq-grid.cellRendererData": {"value": {"action": "quote", "id": identifier, "maker": "Timer Test Maker", "mode": "new"}},
+            }, ["rfq-grid.cellRendererData"])
+            captured = self.dispatch("dp-quote-revision.data", {
+                **values, "dp-quote-save.n_clicks": 1, "dp-quote-context.data": quote["dp-quote-context"]["data"],
+                "dp-quote-status.value": "ACTIVE", "dp-quote-value.value": "1", "dp-quote-unit.value": "Percentage",
+                "dp-quote-side.value": "Bid",
+            }, ["dp-quote-save.n_clicks"])
+            self.assertFalse(captured["dp-quote-modal"]["opened"])
+            opened = self.dispatch("dp-timer-modal.opened", {
+                **values, "rfq-grid.cellRendererData": {"value": {"action": "deadline", "id": identifier}},
+            }, ["rfq-grid.cellRendererData"])
+            self.assertEqual(opened["dp-timer-value"]["value"], "00:00")
+            for action, expected in (("save", today + "T23:59-03:00"), ("remove", None)):
+                self.dispatch("dp-timer-modal.opened", {
+                    **values, "dp-timer-modal.opened": True, "dp-timer-target.data": identifier,
+                    "dp-timer-value.value": "23:59:00", f"dp-timer-{action}.n_clicks": 1,
+                }, [f"dp-timer-{action}.n_clicks"])
+                with closing(sqlite3.connect(self.db)) as conn:
+                    stored = conn.execute(
+                        "SELECT RFQ_PRIORITY, RFQ_DEADLINE, FL_ACTIVE FROM RFQ WHERE RFQ_ID=?", (identifier,)
+                    ).fetchone()
+                self.assertEqual(stored, ("High", expected, 1))
+
     def test_strategy_parse_audits_sdk_and_saves_final_edited_json(self):
         from services import derivatives_prototype
         from services.derivatives_prototype import RFQ_TEXT_SCHEMA
@@ -958,6 +1400,7 @@ class RFQAITests(unittest.TestCase):
             parsed = run_parse(start_parse())
             self.assertIn("Strategy Partially Implemented", json.dumps(parsed["dp-ai-status"]["children"]))
             draft = parsed["dp-draft"]["data"]
+            self.assertIsNone(draft["data"]["general_maturity"])
             self.assertEqual(draft["data"]["id"], values["dp-draft.data"]["data"]["id"])
             self.assertEqual(len({item["id"] for item in draft["data"]["legs"]}), 2)
             self.assertEqual(strategy_from_draft(draft["data"]), extracted)
@@ -1068,7 +1511,7 @@ class RFQAITests(unittest.TestCase):
                             **values, "rfq-tabs.value": tab, "rfq-active-switch.checked": True,
                         }, ["rfq-tabs.value"])
                         self.assertTrue(response["rfq-grid"]["rowData"])
-                        actions = next(col for col in response["rfq-grid"]["columnDefs"]
+                        actions = next(col for col in response["rfq-grid"]["columnDefs"][0]["children"]
                                        if col.get("field") == "actions")
                         self.assertEqual(actions["cellRendererParams"]["mktColorOnly"], role == "gwm")
                     auth = self.dispatch("rfq-auth-content.style", values, ["current-user.data"])
@@ -1088,7 +1531,49 @@ class RFQAITests(unittest.TestCase):
             self.assertIn("session has expired", response["rfq-auth-message"]["children"])
             self.assertEqual(response["rfq-auth-message"]["style"], {"display": "block"})
 
-    def test_gwm_can_conclude_only_stored_mkt_color_type_in_all_asset_classes(self):
+    def test_only_ugm_can_archive_active_derivative_rfqs(self):
+        from services import derivatives_prototype as ui
+        from services.derivatives_rfq_state import LOCAL_TZ
+
+        callback_key = "rfq-archive-modal.opened"
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("INSERT OR IGNORE INTO USER_KEYS VALUES (9011, 'APS Archive Test', 'archive@example.test', 'APS', 1)")
+            conn.execute("""
+                INSERT INTO RFQ (RFQ_ID, CLASS, TYPE, DT_INPUT, FL_ACTIVE, STR_RESPONSE)
+                VALUES (417, 'Derivatives', 'Mkt Color', ?, 1, '[]')
+            """, (datetime.now(LOCAL_TZ).isoformat(),))
+        values = {"rfq-grid.cellRendererData": {"value": {"action": "archive", "rfq_id": 417}},
+                  "rfq-active-switch.checked": True}
+        for key_id in (9001, 9011, 9002):
+            with self.client.session_transaction() as session:
+                session["user_key_id"] = key_id
+            opened = self.dispatch(callback_key, values, ["rfq-grid.cellRendererData"],
+                                   expected_status=200 if key_id == 9002 else 204)
+        target = opened["rfq-archive-target"]["data"]
+        self.assertTrue(opened["rfq-archive-modal"]["opened"])
+        self.assertIn("417", opened["rfq-archive-warning"]["children"])
+        cancelled = self.dispatch(callback_key, {"rfq-archive-cancel.n_clicks": 1}, ["rfq-archive-cancel.n_clicks"])
+        self.assertFalse(cancelled["rfq-archive-modal"]["opened"])
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT FL_ACTIVE FROM RFQ WHERE RFQ_ID=417").fetchone(), (1,))
+        self.dispatch(callback_key, values, ["rfq-grid.cellRendererData"])
+        confirmed = self.dispatch(callback_key, {
+            "rfq-archive-confirm.n_clicks": 1, "rfq-archive-modal.opened": True, "rfq-archive-target.data": target,
+        }, ["rfq-archive-confirm.n_clicks"])
+        self.assertFalse(confirmed["rfq-archive-modal"]["opened"])
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT FL_ACTIVE, USR_CLOSED, STR_RESPONSE FROM RFQ WHERE RFQ_ID=417").fetchone(),
+                             (0, "Trader Test User", "[]"))
+        with patch.object(ui, "DATABASE_PATH", self.db):
+            records = self.dispatch("dp-saved-records.data", {"rfq-tabs.value": "derivatives"},
+                                    ["rfq-tabs.value"])["dp-saved-records"]["data"]
+            profile = {"role": "trader"}
+            self.assertFalse(ui.show_grid(records, True, [], profile)[0])
+            archived, columns = ui.show_grid(records, False, [], profile)
+            self.assertEqual(archived[0]["id"], 417)
+            self.assertFalse(columns[0]["children"][-1]["cellRendererParams"]["canArchive"])
+
+    def test_gwm_can_conclude_only_stored_mkt_color_type_in_fixed_income(self):
         callback_key = next(key for key, spec in self.app.callback_map.items()
                             if getattr(spec.get("callback"), "__name__", None) == "handle_rfq_action")
         with self.client.session_transaction() as session:
@@ -1101,7 +1586,7 @@ class RFQAITests(unittest.TestCase):
                             "INSERT INTO RFQ (CLASS,TYPE,FL_ACTIVE) VALUES (?,?,1)",
                             (asset_class, quote_type),
                         ).lastrowid
-                    allowed = str(quote_type or "").strip().lower() == "mkt color"
+                    allowed = asset_class != "Derivatives" and str(quote_type or "").strip().lower() == "mkt color"
                     result = self.dispatch(callback_key, {
                         "rfq-grid.cellRendererData": {"value": {
                             "action": "close", "rfq_id": rfq_id, "quote_format": "Mkt Color",
@@ -1169,6 +1654,196 @@ class RFQAITests(unittest.TestCase):
         self.dispatch("rfq-live-snapshot.data", {
             **values, "rfq-grid.rowData": snapshot["rows"], "rfq-grid.columnDefs": snapshot["columns"],
         }, ["rfq-live-interval.n_intervals"], expected_status=204, client=reader)
+
+    def test_new_rfq_notices_cover_all_assets_without_alerting_for_existing_records(self):
+        from services.derivatives_rfq_state import LOCAL_TZ
+
+        with self.client.session_transaction() as session:
+            session["user_key_id"] = 9002
+        values = {"rfq-notices-enabled.checked": True, "rfq-sound-enabled.checked": True,
+                  "rfq-tabs.value": "corporate"}
+        interval = ["rfq-live-interval.n_intervals"]
+        stamp = datetime.now(LOCAL_TZ).isoformat()
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("INSERT INTO RFQ (RFQ_ID, CLASS, DT_INPUT) VALUES (409, 'Sovereign Bond', ?)", (stamp,))
+        first = self.dispatch("rfq-notice-cursor.data", values, interval)
+        self.assertNotIn("rfq-toast-events", first)
+        self.assertNotIn("rfq-notice-beep", first)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.executemany("""
+                INSERT INTO RFQ (RFQ_ID, CLASS, TYPE, SEC_NAME, DT_INPUT, FL_ACTIVE) VALUES (?, ?, 'Mkt Color', ?, ?, ?)
+            """, [(402, "Sovereign Bond", "LTN", stamp, 1), (410, "Corporate Bond", "TEST11", stamp, 1),
+                  (411, "Derivatives", "PETR4", stamp, 1)])
+        values["rfq-notice-cursor.data"] = first["rfq-notice-cursor"]["data"]
+        new = self.dispatch("rfq-notice-cursor.data", values, interval)
+        links = [notice["props"]["message"]["props"]["children"][-1]["props"] for notice in new["rfq-toast-events"]["data"]]
+        self.assertEqual([(link["data-rfq-id"], link["children"]) for link in links],
+                         [("402", "Open RFQ"), ("410", "Open RFQ"), ("411", "Open RFQ")])
+        self.assertIn("rfq-notice-beep", new)
+        desktop = self.dispatch("rfq-notice-cursor.data", {
+            **values, "rfq-notices-enabled.checked": False, "rfq-sound-enabled.checked": False,
+            "rfq-desktop-enabled.checked": True,
+        }, interval)
+        self.assertNotIn("rfq-toast-events", desktop)
+        self.assertNotIn("rfq-notice-beep", desktop)
+        self.assertEqual([event["id"] for event in desktop["rfq-desktop-events"]["data"]], [402, 410, 411])
+        values["rfq-notice-cursor.data"] = new["rfq-notice-cursor"]["data"]
+        self.dispatch("rfq-notice-cursor.data", values, interval, expected_status=204)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE RFQ SET FL_ACTIVE=0 WHERE RFQ_ID=411")
+        target = self.dispatch("rfq-notice-target.data", {"rfq-notice-click.data": {"id": 411, "at": 1}},
+                               ["rfq-notice-click.data"])
+        self.assertEqual(target["rfq-tabs"]["value"], "derivatives")
+        self.assertFalse(target["rfq-active-switch"]["checked"])
+        self.assertEqual(target["rfq-notice-target"]["data"]["id"], 411)
+
+    def test_desktop_quote_and_execution_events_reach_both_profiles(self):
+        from services.derivatives_execution import workflow
+        from services.derivatives_quotes import save_quote
+        from services.derivatives_rfq_state import LOCAL_TZ
+        from test_derivatives_execution import APS, UGM, terms
+
+        traders = [self.app.server.test_client(), self.app.server.test_client()]
+        for client, key in zip(traders, (9001, 9002)):
+            with client.session_transaction() as session:
+                session["user_key_id"] = key
+        cursors = [None, None]
+
+        def poll():
+            delivered = []
+            for i, client in enumerate(traders):
+                result = self.dispatch("rfq-notice-cursor.data", {
+                    "rfq-desktop-enabled.checked": True, "rfq-notice-cursor.data": cursors[i],
+                    "rfq-tabs.value": ("sovereign", "corporate")[i],
+                }, ["rfq-live-interval.n_intervals"], client=client)
+                cursors[i] = result["rfq-notice-cursor"]["data"]
+                delivered.append(result.get("rfq-desktop-events", {}).get("data", []))
+            self.assertEqual(delivered[0], delivered[1])
+            return delivered[0]
+
+        def add_rfq(identifier, makers):
+            with closing(sqlite3.connect(self.db)) as conn, conn:
+                conn.execute("""
+                    INSERT INTO RFQ (RFQ_ID, CLASS, TYPE, SEC_NAME, DT_INPUT, REQUESTER, RFQ_JSON, QTY, FL_ACTIVE, STR_RESPONSE)
+                    VALUES (?, 'Derivatives', 'Mkt Color', 'PETR4', ?, 'APS User', ?, 250000, 1, ?)
+                """, (identifier, datetime.now(LOCAL_TZ).isoformat(), json.dumps(terms()),
+                      json.dumps([{"broker name": maker, "received_rfq": True} for maker in makers])))
+
+        def quote(identifier, broker, value, *, best=False, status="ACTIVE"):
+            save_quote(self.db, identifier, broker, {
+                "value": value, "unit": "Percentage", "side": "Ask", "delta": 42,
+                "delta_unit": "Percentage", "best": best, "status": status,
+            }, UGM)
+
+        makers = ["Alpha Test", "Winner Test", "Beta Test", "Pass Test"]
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.executemany("INSERT INTO RFQ_COUNTERPARTY VALUES ('Derivative', ?, 1)", [(name,) for name in makers])
+        self.assertEqual(poll(), [])
+        add_rfq(810, makers)
+        event, = poll()
+        self.assertEqual(event["kind"], "new")
+        self.assertIn("250,000 shares", event["body"])
+        quote(810, makers[3], None, status="PASS")
+        quote(810, makers[0], "1.25")
+        event, = poll()
+        self.assertEqual(event["kind"], "first")
+        self.assertIn("2 of 4 brokers responded", event["body"])
+        quote(810, makers[1], "1.18", best=True)
+        quote(810, makers[2], "1.31")
+        event, = poll()
+        self.assertEqual(event["kind"], "best")
+        self.assertEqual(event["body"].splitlines()[:3], [
+            "BEST · Winner Test · Client pays 1.18%", "Alpha Test · Client pays 1.25%", "Beta Test · Client pays 1.31%",
+        ])
+        destination = self.dispatch("rfq-notice-target.data", {
+            "rfq-notice-click.data": {"id": 810, "kind": "best", "at": 1},
+        }, ["rfq-notice-click.data"], client=traders[1])
+        self.assertEqual(destination["rfq-notice-target"]["data"]["id"], 810)
+        self.assertNotIn("rfq-compare-modal", destination)
+
+        add_rfq(811, [makers[0]])
+        quote(811, makers[0], "1.23", best=True)
+        self.assertEqual([event["kind"] for event in poll()], ["new", "best"])
+        source = workflow.best_quote(workflow.snapshot(self.db, 810, APS))
+        for _ in range(2):
+            execution = workflow.apply(self.db, 810, APS, "add", fields={"source": workflow.source_key(source)})
+        first_row, second_row = execution["allocations"]
+        versions = {row["id"]: row["version"] for row in execution["allocations"]}
+        execution = workflow.apply(self.db, 810, APS, "confirm", step=0, versions=versions, fields={
+            first_row["id"]: {"account": "Private 1", "size": "100"},
+            second_row["id"]: {"account": "Private 2", "size": "250"},
+        })
+        accounts, = poll()
+        self.assertEqual(accounts["kind"], "accounts")
+        self.assertIn("2 accounts · 350 base options", accounts["body"])
+        self.assertNotIn("Private", accounts["body"])
+        versions = {row["id"]: row["version"] for row in execution["allocations"]}
+        execution = workflow.apply(self.db, 810, UGM, "confirm", step=1, versions=versions,
+                                   fields={identifier: {"executed": "50", "average": "39"} for identifier in versions})
+        # Delta completion alone must not notify APS.
+        self.dispatch("rfq-notice-cursor.data", {"rfq-desktop-enabled.checked": True,
+                      "rfq-notice-cursor.data": cursors[1]}, ["rfq-live-interval.n_intervals"],
+                      expected_status=204, client=traders[1])
+        versions = {row["id"]: row["version"] for row in execution["allocations"]}
+        execution = workflow.apply(self.db, 810, UGM, "confirm", step=2, versions=versions)
+        cross, = poll()
+        self.assertEqual(cross["kind"], "cross")
+        self.assertIn("APS to define the cross price", cross["body"])
+        destination = self.dispatch("rfq-notice-target.data", {
+            "rfq-notice-click.data": {**cross, "at": 2},
+        }, ["rfq-notice-click.data"], client=traders[1])
+        self.assertEqual(destination["rfq-notice-target"]["data"]["id"], 810)
+        self.assertNotIn("ex-modal", destination)
+
+    def test_deadline_alert_includes_fixed_income_conventions_and_grid_winner(self):
+        from services.derivatives_rfq_state import LOCAL_TZ
+        from services.rfq_notifications import capture_quote_notices
+
+        now = datetime.now(LOCAL_TZ)
+        with self.client.session_transaction() as session:
+            session["user_key_id"] = 9002
+        values = {"rfq-desktop-enabled.checked": True}
+        tick = ["rfq-live-interval.n_intervals"]
+        baseline = self.dispatch("rfq-notice-cursor.data", values, tick)["rfq-notice-cursor"]["data"]
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.executemany("INSERT INTO RFQ_COUNTERPARTY VALUES ('Sovereign Bond', ?, 1)",
+                             [("Ranking Test",), ("Index Test",)])
+            conn.execute("""
+                INSERT INTO RFQ (RFQ_ID, CLASS, TYPE, SEC_NAME, DT_INPUT, RFQ_DEADLINE,
+                                 REQUESTER, QTY, DIRECTION, FL_ACTIVE, STR_RESPONSE)
+                VALUES (812, 'Sovereign Bond', 'Mkt Color', 'NTN-B', ?, ?, 'APS User', 200, 'Buy', 1, ?)
+            """, (now.isoformat(), now.isoformat(), json.dumps([
+                {"broker name": "Ranking Test", "broker_response": "7.22"},
+                {"broker name": "Index Test", "broker_response": "IPCA + 7.12%"},
+            ])))
+            capture_quote_notices(conn, 812, now.replace(microsecond=0))
+        output = self.dispatch("rfq-notice-cursor.data", {**values, "rfq-notice-cursor.data": baseline}, tick)
+        events = {event["kind"]: event for event in output["rfq-desktop-events"]["data"]}
+        self.assertIn(f"Deadline · {now:%H:%M} São Paulo", events["new"]["body"].splitlines())
+        self.assertIn("200 bonds", events["new"]["body"])
+        self.assertTrue(events["best"]["body"].startswith("BEST · Ranking Test · 7.22%"))
+        self.assertIn("Index Test · IPCA + 7.12%", events["best"]["body"])
+
+    def test_derivatives_poll_shows_rfqs_inserted_after_page_load(self):
+        from services import derivatives_prototype as ui
+        from services.derivatives_rfq_state import LOCAL_TZ
+
+        trader = self.app.server.test_client()
+        with trader.session_transaction() as session:
+            session["user_key_id"] = 9002
+        values = {"rfq-tabs.value": "derivatives", "rfq-live-interval.n_intervals": 1}
+        interval = ["rfq-live-interval.n_intervals"]
+        with patch.object(ui, "DATABASE_PATH", self.db):
+            first = self.dispatch("dp-saved-records.data", values, interval, client=trader)
+            values["dp-saved-signature.data"] = first["dp-saved-signature"]["data"]
+            self.dispatch("dp-saved-records.data", values, interval, client=trader, expected_status=204)
+            with closing(sqlite3.connect(self.db)) as conn, conn:
+                conn.execute("""
+                    INSERT INTO RFQ (RFQ_ID, REQUESTER, CLASS, TYPE, DT_INPUT, FL_ACTIVE)
+                    VALUES (208, 'APS', 'Derivatives', 'Mkt Color', ?, 1)
+                """, (datetime.now(LOCAL_TZ).isoformat(),))
+            refreshed = self.dispatch("dp-saved-records.data", values, interval, client=trader)
+            self.assertEqual([row["id"] for row in refreshed["dp-saved-records"]["data"]], [208])
 
     def test_live_poll_shares_created_and_concluded_fixed_income_rfqs(self):
         reader = self.app.server.test_client()
@@ -1239,7 +1914,7 @@ class RFQAITests(unittest.TestCase):
             self.assertTrue(snapshot["rows"])
             self.assertTrue(all("best_quote" in row for row in snapshot["rows"]))
             self.assertNotIn("Test Broker", json.dumps(snapshot))
-            actions = next(col for col in snapshot["columns"] if col.get("field") == "actions")
+            actions = next(col for col in snapshot["columns"][0]["children"] if col.get("field") == "actions")
             self.assertTrue(actions["cellRendererParams"]["mktColorOnly"])
             with closing(sqlite3.connect(self.db)) as conn, conn:
                 conn.execute("UPDATE USER_KEYS SET FL_ACTIVE=0 WHERE KEY_ID=9002")
@@ -1712,7 +2387,8 @@ class RFQAITests(unittest.TestCase):
     def test_broker_validation_alert_is_displayed_and_quote_is_unchanged(self):
         original = json.dumps([{"broker name": "Test Broker", "broker_response": "100", "timestamp": "2026-01-01T10:00"}])
         with closing(sqlite3.connect(self.db)) as conn, conn:
-            conn.execute("INSERT INTO RFQ (RFQ_ID, CLASS, STR_RESPONSE) VALUES (42, 'Sovereign Bond', ?)", (original,))
+            conn.execute("INSERT INTO RFQ (RFQ_ID, CLASS, STR_RESPONSE, FL_ACTIVE) VALUES (42, 'Sovereign Bond', ?, 1)",
+                         (original,))
         response = self.dispatch("rfq-error-notification.message", {
             "rfq-grid.cellValueChanged": {"colId": self.page._counterparty_slug("Test Broker"),
                                           "data": {"rfq_id": 42}, "newValue": "100|99:99"},

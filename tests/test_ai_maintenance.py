@@ -83,6 +83,52 @@ class MaintenanceTests(unittest.TestCase):
             conn.execute("UPDATE USER_KEYS SET FL_ACTIVE=0 WHERE KEY_ID=1")
         self.assertFalse(self.engine.authorized(MASTER))
 
+    def test_signed_master_login_works_with_missing_or_stale_browser_profile(self):
+        from flask import Flask, session
+
+        server = Flask("maintenance-signed-master")
+        server.secret_key = "maintenance-tests-only"
+        server.config["DASHRF_PROFILE_ACCESS"] = True
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("ALTER TABLE USER_KEYS ADD COLUMN EMAIL TEXT")
+        with server.test_request_context("/"):
+            session["user_key_id"] = MASTER["key_id"]
+            for browser_profile in (None, {}, TRADER, {**MASTER, "role": "trader", "user": "Stale name"}):
+                with self.subTest(browser_profile=browser_profile):
+                    self.assertTrue(self.engine.authorized(browser_profile))
+                    self.assertEqual(self.engine.identity(browser_profile)["user"], MASTER["user"])
+
+    def test_signed_identity_still_rejects_forged_revoked_and_missing_logins(self):
+        from flask import Flask, session
+
+        server = Flask("maintenance-signed-restrictions")
+        server.secret_key = "maintenance-tests-only"
+        server.config["DASHRF_PROFILE_ACCESS"] = True
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("ALTER TABLE USER_KEYS ADD COLUMN EMAIL TEXT")
+        with server.test_request_context("/"):
+            self.assertFalse(self.engine.authorized(MASTER))
+            session["user_key_id"] = TRADER["key_id"]
+            self.assertFalse(self.engine.authorized(MASTER))
+            session["user_key_id"] = MASTER["key_id"]
+            self.assertTrue(self.engine.authorized(None))
+            with closing(sqlite3.connect(self.db)) as conn, conn:
+                conn.execute("UPDATE USER_KEYS SET FL_ACTIVE=0 WHERE KEY_ID=?", (MASTER["key_id"],))
+            self.assertFalse(self.engine.authorized(MASTER))
+
+    def test_prompt_activation_records_signed_master_instead_of_stale_browser_user(self):
+        from flask import Flask, session
+
+        server = Flask("maintenance-signed-activation")
+        server.secret_key = "maintenance-tests-only"
+        server.config["DASHRF_PROFILE_ACCESS"] = True
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("ALTER TABLE USER_KEYS ADD COLUMN EMAIL TEXT")
+        with server.test_request_context("/"):
+            session["user_key_id"] = MASTER["key_id"]
+            saved = self.engine.activate_prompt(self.prompt.id, "Reviewed instructions", "model-a", "Test", user=TRADER)
+            self.assertEqual(self.engine.prompt(saved.id)["CREATED_BY"], MASTER["user"])
+
     def test_usage_local_boundaries_and_historical_call_count(self):
         result = self.engine.usage("2026-11-09")
         self.assertEqual((result["daily"]["REQUESTS"], result["daily"]["TOTAL_TOKENS"]), (4, 33))
@@ -116,6 +162,35 @@ class MaintenanceTests(unittest.TestCase):
         result = self.engine.usage("2026-11-09", period="DLY")
         self.assertEqual(result["trend"][0]["BUCKET"], "00:00")
         self.assertEqual(result["trend"][0]["TOTAL_TOKENS"], 25)
+
+    def test_usage_flow_and_calendar_reconcile_without_guessing_asset_classes(self):
+        report = self.engine.usage("2026-11-09")
+        by_path = {(row["asset"], row["activity"], row["user"]): row["tokens"] for row in report["flow"]}
+        self.assertEqual(by_path, {("Fixed Income", "Quotes import", "Alice"): 157,
+                                   ("Unclassified", "RFQ", "Alice"): 8})
+        self.assertEqual(sum(by_path.values()), report["selected"]["TOTAL_TOKENS"])
+        calendar = self.engine.usage_calendar("2026-11-09")
+        self.assertEqual([(row["day"], row["tokens"], row["calls"], row["unreported"]) for row in calendar],
+                         [("2026-11-08", 132, 1, 0), ("2026-11-09", 33, 4, 1)])
+        failed_only = self.engine.usage_calendar("2026-11-09", user="Bob")[0]
+        self.assertEqual((failed_only["tokens"], failed_only["unreported"]), (0, 1))
+
+    def test_reliability_uses_actual_calls_valid_timings_and_reported_usage(self):
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE AI_REQUEST_LOG SET DT_FINISHED='2026-11-09T03:01:04Z' WHERE LOG_ID=2")
+            conn.execute("UPDATE AI_REQUEST_LOG SET DT_FINISHED='2026-11-09T15:00:59Z' WHERE LOG_ID=4")
+            conn.execute("UPDATE AI_REQUEST_LOG SET MODEL='model-b' WHERE LOG_ID=6")
+        data = self.engine.usage_reliability("2026-11-09", period="DLY")
+        self.assertEqual((data["calls"], data["reported"], data["errors"]), (4, 3, 1))
+        self.assertEqual(data["models"], [
+            {"model": "model-a", "calls": 1, "median": 4.0, "p95": 4.0},
+            {"model": "model-b", "calls": 1, "median": 0.0, "p95": 0.0},
+        ])
+        self.assertIsNone(next(row["tokens"] for row in data["outcomes"] if row["status"] == "failed"))
+        month = self.engine.usage_reliability("2026-11-09", period="MTD")
+        self.assertEqual(month["calls"], 5)
+        self.assertEqual(month["models"][0]["median"], 2.0)
+        self.assertAlmostEqual(month["models"][0]["p95"], 3.8)
 
     def test_year_to_date_groups_local_monday_weeks_and_clips_both_date_boundaries(self):
         with closing(sqlite3.connect(self.db)) as conn, conn:
@@ -284,7 +359,7 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0], 0)
 
 
-HAS_DASH = all(importlib.util.find_spec(name) for name in ("dash", "dash_ag_grid", "plotly"))
+HAS_DASH = all(importlib.util.find_spec(name) for name in ("dash", "dash_ag_grid", "dash_mantine_components"))
 
 
 @unittest.skipUnless(HAS_DASH, "Run in the dashboard's Dash environment.")
@@ -297,6 +372,8 @@ class MaintenanceUITests(unittest.TestCase):
         (cls.root / "data").mkdir()
         cls.db = cls.root / "data" / "fixed_income.db"
         populate(cls.db)
+        with closing(sqlite3.connect(cls.db)) as conn, conn:
+            conn.execute("ALTER TABLE USER_KEYS ADD COLUMN EMAIL TEXT")
         cls.engine = AIMaintenanceService(cls.db, clock=lambda: NOW)
         cls.page = types.ModuleType("maintenance_ui_page")
         cls.page.__file__ = str(cls.root / "pages" / "ai_maintenance.py")
@@ -337,12 +414,30 @@ class MaintenanceUITests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
         return response.json["response"]
 
-    def test_layout_and_dependencies_register_and_include_four_tabs(self):
+    @staticmethod
+    def component_props(value, component_type):
+        if isinstance(value, list):
+            for child in value:
+                yield from MaintenanceUITests.component_props(child, component_type)
+        elif isinstance(value, dict):
+            props = value.get("props", {})
+            if value.get("type") == component_type:
+                yield props
+            yield from MaintenanceUITests.component_props(props.get("children"), component_type)
+
+    def test_layout_and_dependencies_register_with_tabs_in_order(self):
         self.assertEqual(self.registered_path, "/ai-maintenance")
         response = self.client.get("/_dash-layout")
         self.assertEqual(response.status_code, 200)
-        for label in ("Usage", "Prompts", "Routine chats", "AI request log"):
-            self.assertIn(label, response.get_data(as_text=True))
+        tabs = next(props for props in self.component_props(response.json, "Tabs") if props["id"] == "aim-tab")
+        self.assertEqual(tabs["value"], "usage")
+        self.assertEqual([(tab["value"], tab["label"]) for tab in self.component_props(tabs["children"], "Tab")], [
+            ("usage", "AI Usage"),
+            ("prompts", "Prompts"),
+            ("requests", "AI Request Log"),
+            ("activities", "Configurar Atividades"),
+            ("chats", "Routine Chats"),
+        ])
         self.assertEqual(self.client.get("/_dash-dependencies").status_code, 200)
 
     def test_metadata_and_data_callbacks_reject_non_master(self):
@@ -355,6 +450,25 @@ class MaintenanceUITests(unittest.TestCase):
         self.assertEqual(response["aim-requests-grid"]["getRowsResponse"]["rowData"], [])
         response = self.dispatch("aim-request-detail.children", {"current-user.data": TRADER, "aim-selected-request.data": 1})
         self.assertNotIn("Original instructions", json.dumps(response))
+
+    def test_signed_master_cookie_opens_page_and_logs_without_browser_identity(self):
+        with patch.dict(self.app.server.config, {"SECRET_KEY": "maintenance-callback-tests-only", "DASHRF_PROFILE_ACCESS": True}):
+            try:
+                with self.client.session_transaction() as signed_session:
+                    signed_session["user_key_id"] = MASTER["key_id"]
+                response = self.dispatch("aim-shell.style", {"current-user.data": None})
+                self.assertEqual(response["aim-shell"]["style"], {})
+                self.assertEqual(response["aim-access"]["style"], {"display": "none"})
+                records = self.dispatch("aim-requests-grid.getRowsResponse", {"current-user.data": TRADER,
+                    "aim-requests-grid.getRowsRequest": {"startRow": 0, "endRow": 25}})
+                self.assertEqual(records["aim-requests-grid"]["getRowsResponse"]["rowCount"], 6)
+                with self.client.session_transaction() as signed_session:
+                    signed_session["user_key_id"] = TRADER["key_id"]
+                response = self.dispatch("aim-shell.style", {"current-user.data": MASTER})
+                self.assertEqual(response["aim-shell"]["style"], {"display": "none"})
+            finally:
+                with self.client.session_transaction() as signed_session:
+                    signed_session.clear()
 
     def test_grid_callback_fetches_entire_count_without_payload_columns(self):
         response = self.dispatch("aim-requests-grid.getRowsResponse", {"aim-requests-grid.getRowsRequest":
@@ -383,25 +497,50 @@ class MaintenanceUITests(unittest.TestCase):
         self.assertNotIn("do-not-expose", json.dumps(response))
         usage = self.dispatch("aim-usage-content.children", {"aim-usage-date.date": "2026-11-09",
             "aim-usage-user.value": ALL, "aim-usage-workload.value": ALL, "aim-period.value": "DLY"})
-        self.assertIn("Token consumption", json.dumps(usage))
+        self.assertIn("Token flow", json.dumps(usage))
         prompt = self.dispatch("aim-active-prompt.data", {"aim-prompt.value": 1})
         self.assertEqual(prompt["aim-active-prompt"]["data"]["INSTRUCTIONS"], "Original instructions")
+        self.assertFalse(prompt["aim-prompt-workspace"]["hidden"])
+        linked = self.dispatch("aim-active-prompt.data", {"aim-prompt.value": 1, "aim-history-target.data": 1},
+                               "aim-history-target.data")
+        self.assertEqual(linked["aim-history"]["value"], 1)
+        self.assertTrue(linked["aim-prompt-history"]["open"])
         history = self.dispatch("aim-history-content.children", {"aim-history.value": 1,
             "aim-active-prompt.data": prompt["aim-active-prompt"]["data"]})
         self.assertFalse(history["aim-restore"]["disabled"])
 
+    def test_prompt_catalog_search_preserves_selection(self):
+        metadata = self.dispatch("aim-prompt-catalog.data")
+        catalog = metadata["aim-prompt-catalog"]["data"]
+        self.assertTrue({"NTNB_RUN", "fill_test"}.issubset(row["PROMPT_KEY"] for row in catalog))
+        values = {"aim-prompt-catalog.data": catalog, "aim-prompt-search.value": "RFQ fill test"}
+        found = self.dispatch("aim-prompt.options", values, "aim-prompt-search.value")
+        choices = found["aim-prompt"]["options"]
+        self.assertEqual([item["value"] for item in choices], [2])
+        self.assertIn("fill_test", json.dumps(choices))
+        self.assertNotIn("value", found["aim-prompt"])
+        values["aim-prompt-search.value"] = "no matching prompt"
+        empty = self.dispatch("aim-prompt.options", values, "aim-prompt-search.value")
+        self.assertEqual(empty["aim-prompt"]["options"], [])
+        self.assertIn("No prompts match", empty["aim-prompt-search-status"]["children"])
+
     def test_usage_renders_model_and_user_routine_analysis(self):
         response = self.dispatch("aim-usage-content.children", {"aim-usage-date.date": "2026-11-09",
             "aim-usage-user.value": ALL, "aim-usage-workload.value": ALL, "aim-period.value": "MTD"})
-        def grids(value):
-            if isinstance(value, list):
-                return [grid for child in value for grid in grids(child)]
-            if isinstance(value, dict):
-                if value.get("type") == "AgGrid":
-                    return [value["props"]]
-                return grids(value.get("props", {}).get("children"))
-            return []
-        tables = {grid["id"]: grid for grid in grids(response["aim-usage-content"]["children"])}
+        content = response["aim-usage-content"]["children"]
+        charts = {store["id"]: store["data"] for store in self.component_props(content, "Store")}
+        flow = charts["aim-token-flow-options"]["series"][0]
+        self.assertEqual(flow["type"], "sankey")
+        links = flow["data"]
+        self.assertEqual(sum(weight for source, _, weight in links if source.startswith("asset:")), 165)
+        self.assertEqual(sum(weight for source, _, weight in links if source.startswith("activity:")), 165)
+        people = charts["aim-usage-by-person-options"]["series"][0]
+        self.assertEqual(people["type"], "pie")
+        self.assertEqual(people["innerSize"], "71%")
+        self.assertEqual(people["data"], [{"name": "Alice", "y": 165}])
+        self.assertFalse(list(self.component_props(content, "Graph")))
+        self.assertFalse(list(self.component_props(content, "AgGrid")))
+        tables = {grid["id"]: grid for grid in self.component_props(response["aim-usage-tables"]["children"], "AgGrid")}
         self.assertEqual(len(tables), 4)
         self.assertEqual(sum(row["TOTAL_TOKENS"] for row in tables["aim-usage-models-grid"]["rowData"]), 165)
         combined = tables["aim-usage-user-routines-grid"]["rowData"]
@@ -414,18 +553,47 @@ class MaintenanceUITests(unittest.TestCase):
         self.assertEqual(response["aim-usage-user"]["value"], "Alice")
         self.assertEqual(response["aim-usage-workload"]["value"], scope)
 
-    def test_year_to_date_renders_weekly_and_inspects_matching_year(self):
+    def test_year_to_date_shows_calendar_and_inspects_matching_year(self):
         scope = scope_value("routines", "NTNB_RUN")
         response = self.dispatch("aim-usage-content.children", {"aim-usage-date.date": "2026-11-09",
             "aim-usage-user.value": "Alice", "aim-usage-workload.value": scope, "aim-period.value": "YTD"})
-        rendered = json.dumps(response)
-        self.assertIn("Weekly reported tokens", rendered)
-        self.assertIn("Year-to-date tokens", rendered)
-        self.assertNotIn("Daily tokens", rendered)
+        self.assertIn("Reported tokens", json.dumps(response))
+        heatmap = self.dispatch("aim-usage-calendar.children", {"aim-usage-date.date": "2026-11-09",
+            "aim-usage-user.value": "Alice", "aim-usage-workload.value": scope})
+        chart = heatmap["aim-usage-calendar"]["children"]
+        self.assertEqual((chart["namespace"], chart["type"]), ("dash_mantine_components", "Heatmap"))
+        props = chart["props"]
+        self.assertEqual((props["startDate"], props["endDate"]), ("2026-01-01", "2026-11-09"))
+        self.assertEqual(props["data"], {"2026-11-08": 132, "2026-11-09": 25})
+        self.assertTrue(props["withTooltip"])
+        self.assertIn("09 Nov 2026 · 25 tokens", heatmap["aim-usage-calendar-range"]["children"])
         linked = self.page.navigation_changes(self.engine, "aim-usage-inspect", {"tab": "usage"},
                                               ("2026-11-09", "Alice", scope, "YTD"))
         self.assertEqual((linked["tab"], linked["start"], linked["end"], linked["user"], linked["workload"]),
                          ("requests", "2026-01-01", "2026-11-09", "Alice", scope))
+
+    def test_reliability_control_changes_timing_scope_independently(self):
+        values = {"aim-usage-date.date": "2026-11-09", "aim-usage-user.value": ALL,
+                  "aim-usage-workload.value": ALL, "aim-period.value": "YTD"}
+        for period, expected_range, count in (("DLY", "09 Nov 2026", 4), ("MTD", "01 Nov – 09 Nov 2026", 5),
+                                             ("YTD", "01 Jan – 09 Nov 2026", 5)):
+            result = self.dispatch("aim-reliability-content.children", {**values, "aim-reliability-period.value": period},
+                                   "aim-reliability-period.value")
+            self.assertEqual(result["aim-reliability-range"]["children"], expected_range)
+            self.assertIn(f"1 / {count}", json.dumps(result["aim-reliability-health"]))
+            content = result["aim-reliability-content"]["children"]
+            self.assertIn("Processing time by model", json.dumps(content))
+            charts = {store["id"]: store["data"] for store in self.component_props(content, "Store")}
+            speed = charts["aim-model-timing-options"]
+            self.assertEqual([(series["type"], series["name"]) for series in speed["series"]],
+                             [("bar", "Median"), ("bar", "95th percentile")])
+            outcomes = charts["aim-tokens-by-outcome-options"]
+            self.assertEqual(outcomes["chart"]["type"], "bar")
+            self.assertEqual(outcomes["xAxis"]["categories"], ["Completed", "Failed"])
+            self.assertEqual([point["y"] for point in outcomes["series"][0]["data"]],
+                             [33 if period == "DLY" else 45, None])
+            self.assertFalse(list(self.component_props(content, "Graph")))
+            self.assertNotIn("aim-usage-content", result)
 
     def test_activation_callback_saves_once_and_rejects_replay(self):
         store = PromptStore(self.db)

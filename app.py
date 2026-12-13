@@ -1,7 +1,8 @@
 import re
 
 from dash import Dash, Input, Output, State, callback, ctx, dcc, html
-from flask import session
+from flask import send_from_directory, session
+from pathlib import Path
 import dash
 import dash_bootstrap_components as dbc
 import dash_mantine_components as dmc
@@ -12,6 +13,7 @@ app = Dash(
     __name__,
     use_pages=True,
     title="Unified Global Markets",
+    assets_path_ignore=[r"^fx_recon_vendor$"],
     external_stylesheets=[dbc.themes.BOOTSTRAP],
     external_scripts=[
         "https://code.highcharts.com/highcharts.js",
@@ -23,6 +25,11 @@ app = Dash(
 app.server.secret_key = load_session_secret()
 app.server.config["SESSION_COOKIE_HTTPONLY"] = True
 app.server.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+
+
+@app.server.get("/rfq-notification-worker.js")
+def rfq_notification_worker():
+    return send_from_directory(Path(__file__).resolve().parent / "services", "rfq_notification_worker.js")
 
 app.index_string = """
 <!DOCTYPE html>
@@ -94,7 +101,7 @@ top_nav = html.Nav(
                     active="exact",
                     className="nav-tab",
                 ),
-                nav_group("FX", "fx", [("Trading", "/fx-trading")]),
+                nav_group("FX", "fx", [("Trading", "/fx-trading"), ("FX Recon", "/fx-recon")]),
                 nav_group("UGM", "ugm", [("Routines", "/routines"), ("AI Maintenance", "/ai-maintenance"), ("Access", "/keys")]),
             ],
         ),

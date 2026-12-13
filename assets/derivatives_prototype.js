@@ -1,6 +1,52 @@
 (function () {
     var c = window.dashAgGridComponentFunctions = window.dashAgGridComponentFunctions || {};
     var h = React.createElement;
+    var grid = window.dashAgGridFunctions = window.dashAgGridFunctions || {};
+    grid.derivativeRfqPriorityOrder = (left, right) => ["Urgent", "High", "Normal"].indexOf(left) -
+        ["Urgent", "High", "Normal"].indexOf(right);
+    c.DerivativeRfqPriority = function(p) {
+        const name = ["Normal", "High", "Urgent"].includes(p.value) ? p.value : "Normal";
+        return h("span", {className:"dp-priority-dot dp-priority-" + name.toLowerCase(), title:name, "aria-label":name});
+    };
+
+    function timerState(deadline, now) {
+        const end = Date.parse(deadline);
+        if (!Number.isFinite(end)) return {label:"—", state:""};
+        let seconds = Math.ceil((end - now) / 1000);
+        if (seconds <= 0) return {label:"Expired", state:"expired"};
+        const state = seconds <= 300 ? "near" : "";
+        const hours = Math.floor(seconds / 3600);
+        seconds %= 3600;
+        const label = [Math.floor(seconds / 60), seconds % 60].map(n => String(n).padStart(2, "0")).join(":");
+        return {label:hours ? String(hours).padStart(2, "0") + ":" + label : label, state};
+    }
+
+    c.DerivativeRfqTimer = function(p) {
+        const closed = !p.data || p.data.closed;
+        const deadline = closed ? null : p.value;
+        const [now, setNow] = React.useState(Date.now);
+        React.useEffect(() => {
+            setNow(Date.now());
+            if (!deadline || Date.parse(deadline) <= Date.now()) return;
+            const tick = window.setInterval(() => {
+                const stamp = Date.now();
+                setNow(stamp);
+                if (stamp >= Date.parse(deadline)) window.clearInterval(tick);
+            }, 1000);
+            return () => window.clearInterval(tick);
+        }, [deadline]);
+        const timer = timerState(deadline, now);
+        const title = p.value ? "Quote deadline " + p.value.slice(11, 16) + " São Paulo" : "Set quote deadline";
+        const props = {className:"dp-timer", "data-state":timer.state, title};
+        if (!closed) Object.assign(props, {type:"button", "aria-label":title + " · Edit", onClick:event => {
+            event.stopPropagation();
+            p.setData({action:"deadline", id:p.data.id});
+        }});
+        return h(closed ? "span" : "button", props,
+            deadline ? h("svg",{viewBox:"0 0 24 24",width:13,height:13,fill:"none",stroke:"currentColor",
+                strokeWidth:1.7,strokeLinecap:"round","aria-hidden":true},h("circle",{cx:12,cy:12,r:9}),
+                h("path",{d:"M12 7v5l3 2"})) : null, timer.label);
+    };
     function format(value, unit) {
         return value == null || value === "" ? "—" : Number(value).toLocaleString("en-US", {minimumFractionDigits:2, maximumFractionDigits:4}) + (unit === "Percentage" ? "%" : "");
     }
@@ -28,16 +74,34 @@
         return h("div", {className:"dp-row-actions"},
             h(c.DerivativeRfqView, p),
             h("button", {type:"button", className:"dp-copy-rfq", disabled:!rfqText,
-                title:rfqText ? "Copy RFQ" : "No saved RFQ text", "aria-label":"Copy RFQ",
+                title:rfqText ? "Share RFQ" : "No saved RFQ text", "aria-label":"Share RFQ",
+                "aria-haspopup":"dialog",
                 onClick:event => {
                     event.stopPropagation();
-                    if(rfqText) dc.derivativeRfq.copy(rfqText);
+                    if(rfqText) p.setData({action:"share",id:p.data.id});
                 }},
                 h("svg", {viewBox:"0 0 24 24", width:16, height:16, fill:"none", stroke:"currentColor",
-                    strokeWidth:1.6, "aria-hidden":true},
-                    h("rect", {x:8, y:8, width:12, height:12, rx:2}),
-                    h("path", {d:"M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"}))),
-            p.value && p.data.persisted ? h(c.DerivativeExecutionButton, p) : null);
+                    strokeWidth:1.6, strokeLinecap:"round", strokeLinejoin:"round", "aria-hidden":true},
+                    h("path", {d:"M12 15V3m-4 4 4-4 4 4M7 10H5v11h14V10h-2"}))),
+            p.value && p.data.persisted ? h(c.DerivativeExecutionButton, p) : null,
+            p.data.closed && p.data.can_renew ? h("button", {
+                type:"button", className:"dp-renew-rfq", title:"Refresh RFQ", "aria-label":"Refresh RFQ",
+                onClick:event => {
+                    event.stopPropagation();
+                    p.setData({action:"renew",id:p.data.id});
+                }},
+                h("svg",{viewBox:"0 0 24 24",width:16,height:16,fill:"none",stroke:"currentColor",
+                    strokeWidth:1.6,strokeLinecap:"round",strokeLinejoin:"round","aria-hidden":true},
+                    h("path",{d:"M20 7v5h-5M4 17v-5h5M5 8a8 8 0 0 1 13.2-2L20 8M4 16l1.8 2A8 8 0 0 0 19 16"}))) : null,
+            p.canArchive && !p.data.closed ? h("button", {
+                type:"button", className:"dp-archive-rfq", title:"Archive RFQ", "aria-label":"Archive RFQ",
+                onClick:event => {
+                    event.stopPropagation();
+                    p.setData({action:"archive",rfq_id:p.data.id});
+                }},
+                h("svg",{viewBox:"0 0 24 24",width:16,height:16,fill:"none",stroke:"currentColor",
+                    strokeWidth:1.6,strokeLinecap:"round",strokeLinejoin:"round","aria-hidden":true},
+                    h("path",{d:"M3 5h18v4H3zM5 9v11h14V9M10 13h4"}))) : null);
     };
     function smallNumber(value) {
         return value == null ? '—' : Number(value).toLocaleString('en-US',{maximumFractionDigits:4});
@@ -78,9 +142,10 @@
         const best = !missing && !passed && q.best === true;
         const maker = p.maker || p.colDef?.headerName || 'Market maker';
         const editable = p.data && !p.data.closed && (p.data.quote_makers || []).includes(maker);
-        const state = passed ? 'Pass' : missing ? 'No quote' : best ? 'Best quote' : 'Market quotation';
+        const awaiting = missing && q?.received_rfq === true;
+        const state = passed ? 'Pass' : awaiting ? 'Awaiting response' : missing ? 'No quote' : best ? 'Best quote' : 'Market quotation';
         const cls = 'dp-quote-card' + (missing ? ' dp-quote-missing' : best ? ' dp-quote-best' : '')
-            + (passed ? ' dp-quote-pass' : '');
+            + (passed ? ' dp-quote-pass' : '') + (awaiting ? ' dp-quote-awaiting' : '');
         const value = passed ? 'Pass' : missing ? '—' : q.legacy_text ||
             format(Number(q.value), q.unit) + (q.side ? ' ' + q.side : '');
         const delta = !passed && q?.delta != null ? 'Δ ' + formatDelta(q.delta, q.delta_unit) : null;
@@ -91,7 +156,7 @@
             Object.assign(props, {type:'button', 'aria-label':maker + ' · ' + tooltip,
                 onClick: event => {
                     event.stopPropagation();
-                    p.setData({action:'quote', id:p.data.id, maker:maker});
+                    p.setData({action:'quote', id:p.data.id, maker:maker, mode:q?.status ? 'edit' : 'new'});
                 }});
         }
         return h(editable ? 'button' : 'div', props,
@@ -114,6 +179,7 @@
     var dc=window.dash_clientside=window.dash_clientside||{};
     dc.derivativeRfq={
         barrierDirection:barrierDirection,
+        timerState:timerState,
         submissionFocus:function(hidden){
             const overlay=document.getElementById('dp-submission-overlay');
             const workspace=document.getElementById('dp-modal-workspace');
@@ -133,7 +199,8 @@
             var enums={direction:['Buy','Sell'],option:['Put','Call'],barrier:['None','KI','KO'],
                 solve:['None','Strike','Barrier Level','Rebate'],underlying_position:['','BUY','SELL','OWN'],
                 unit:['Percentage','Nominal'],size_unit:['Shares','Financial'],borrow:['N/A','Market','Subsidized'],
-                side:['','Bid','Ask'],exercise_style:['American','European'],observation:['Discrete — Close','Continuous','European']};
+                side:['','Bid','Ask'],exercise_style:['American','European'],observation:['Discrete — Close','Continuous','European'],
+                priority:['Normal','High','Urgent']};
             var numbers=['reference','size','rate','strike','level','rebate','premium','ratio'];
             (changes||[]).forEach(function(change){
                 var id=change.id,name=id.field,value=change.value;
@@ -143,6 +210,12 @@
                 if(name==='zero' && typeof value!=='boolean')return;
                 var target=id.leg==='general'?d:d.legs.find(l=>l.id===id.leg);
                 if(!target)return;
+                if(name==='general_maturity' && target===d){
+                    d.general_maturity=value||null;
+                    if(d.general_maturity)d.legs.forEach(l=>{l.maturity=d.general_maturity;});
+                    return;
+                }
+                if(name==='maturity' && target!==d && d.general_maturity)return;
                 if(id.type==='dp-leg-toggle'){
                     if(typeof value!=='boolean')return;
                     if(name!=='underlying_enabled'){
@@ -254,8 +327,12 @@
             var borrowLocked = ro || !canEditBorrow(d);
             syncValue({type:'dp-field',leg:'general',field:'borrow'},d.borrow,{disabled:borrowLocked});
             syncValue({type:'dp-field',leg:'general',field:'rate'},d.rate==null?'':d.rate,{disabled:borrowLocked});
+            syncValue({type:'dp-field',leg:'general',field:'general_maturity'},d.general_maturity||null);
+            syncValue({type:'dp-field',leg:'general',field:'priority'},d.priority||'Normal',{disabled:ro});
+            syncValue({type:'dp-field',leg:'general',field:'quote_deadline'},d.quote_deadline||'',{readOnly:ro});
             d.legs.forEach(function(l){
                 if(!ids.some(x=>x.leg===l.id))return;
+                syncValue({type:'dp-field',leg:l.id,field:'maturity'},l.maturity||null,{disabled:ro||!!d.general_maturity});
                 set({type:'dp-leg-block',leg:l.id},{className:'dp-leg dp-leg-'+l.direction.toLowerCase()+(l.solve!=='None'?' dp-leg-has-solve':'')});
                 set({type:'dp-leg-side',leg:l.id},{children:l.direction,className:'dp-'+l.direction.toLowerCase()});
                 set({type:'dp-leg-option',leg:l.id},{children:l.option,className:'dp-option-'+l.option.toLowerCase()});
@@ -332,6 +409,23 @@
             if(!ok)window.prompt("Copy RFQ",text);
             return {copied:ok,at:Date.now()};
         },
+        copySharedRfq:async function(clicks, context, text){
+            if(dc.callback_context.triggered_id !== "dp-share-copy" || !clicks || !context || !text) return "";
+            const result = await dc.derivativeRfq.copy(text);
+            return result.copied ? "✓ RFQ text copied" : "Select the RFQ text to copy it manually.";
+        },
+        trackSharedRfqSelections:function(selected, context, previous){
+            if (!context?.editable) return null;
+            const current = selected || [];
+            const sameDialog = previous?.opened_at === context.opened_at;
+            const last = new Set(sameDialog ? previous.selected : context.initial);
+            const next = new Set(current);
+            const times = new Map(sameDialog ? Object.entries(previous.times) : []);
+            const timestamp = new Date().toISOString();
+            for (const maker of last) if (!next.has(maker)) times.delete(maker);
+            for (const maker of next) if (!last.has(maker)) times.set(maker, timestamp);
+            return {opened_at: context.opened_at, selected: current, times: Object.fromEntries(times)};
+        },
         copyGrid:function(n,rows,cols){
             if(!n)return dc.no_update;
             var fields=[];
@@ -342,6 +436,7 @@
             (rows||[]).forEach(row=>lines.push(fields.map(c=>{var q=row[c.field];
                 if(q?.status==='PASS')return 'Pass';
                 if(q?.legacy_text)return q.legacy_text.replace(/[\t\r\n]/g,' ');
+                if(q?.received_rfq !== undefined && q.value == null)return '';
                 if(q && typeof q==="object")return format(q.value,q.unit)+(q.side?' '+q.side:'')+(q.unit==='Nominal'?' nominal':'')+(q.delta!=null?" Δ "+formatDelta(q.delta,q.delta_unit):"")+(q.best?' [best]':'');
                 if(c.field==='underlying')return row.underlying+' · Ref. '+format(row.reference,'Nominal');
                 if(c.field==='strategy')return row.strategy+' · '+row.structure_text;

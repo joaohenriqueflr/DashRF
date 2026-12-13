@@ -1,8 +1,10 @@
 # UGM AI Maintenance
 
 Open **UGM → AI Maintenance** at `/ai-maintenance` with an active master profile.
-The page rechecks the profile's key ID, user name, active flag and master role in
+The page resolves the signed login session used by the account bubble and routing,
+then rechecks the profile's key ID, user name, active flag and master role in
 `USER_KEYS` before returning data, exporting records or activating a prompt.
+A missing or stale browser profile does not override a valid signed login.
 
 - **Configurar atividades:** select a routine and an existing activity in the left
   menus, describe the desired behavior, inputs and expected result, and attach

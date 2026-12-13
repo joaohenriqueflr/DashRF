@@ -12,7 +12,7 @@ import unittest
 
 from services.derivatives_rfq_state import blank, leg
 from services.derivatives_execution.calculations import (
-    adjust_premium, calculate_gross_revenue, decimal_value, final_suggestions,
+    adjust_premium, calculate_executed_size, calculate_gross_revenue, decimal_value, final_suggestions,
 )
 from services.derivatives_execution.grids import columns, grid_rows, metrics
 from services.derivatives_execution.repository import ensure_schema
@@ -36,6 +36,13 @@ def terms():
 
 
 class CalculationTests(unittest.TestCase):
+    def test_executed_size_uses_the_quote_ratio_and_retains_full_size_at_target(self):
+        self.assertEqual(calculate_executed_size("1000", "420", "210", "-42"), "500")
+        self.assertEqual(calculate_executed_size("45", "16", "16", "35"), "45")
+        self.assertEqual(calculate_executed_size("45", "16", "20", "35"), "45")
+        self.assertEqual(calculate_executed_size("45", "0", "0", "0"), "45")
+        self.assertIsNone(calculate_executed_size("45", "16", None, "35"))
+
     def test_directional_price_adjustments(self):
         for value, side, unit, delta, pm, result in [
             (".385", "Bid", "Nominal", "42", "38.46", ("0.4018", "Bid", "-0.0168")),
@@ -220,13 +227,48 @@ class ExecutionWorkflowTests(unittest.TestCase):
         self.act(identifier, APS, 0)
         self.assertIsNone(self.row(identifier)["limit"])
 
+    def test_executed_size_override_is_saved_per_allocation_and_can_be_cleared(self):
+        self.prepare()
+        a, b = self.add("1000"), self.add("2000")
+        self.act(a, UGM, 1, "edit", executed="210", average="50", executed_size="520")
+        self.act(b, UGM, 1, "edit", executed="420", average="55")
+        rows = grid_rows(self.read(), 1, True)
+        self.assertEqual([(r["requested"], r["balance"], r["executed_size"]) for r in rows],
+                         [("420", "210", "520"), ("840", "420", "1000")])
+        self.act(a, UGM, 1)
+        self.act(a, UGM, 2, "return")
+        self.act(a, UGM, 1, "edit", executed="168")
+        self.assertEqual(self.row(a)["executed_size"], "520")
+        self.act(a, UGM, 1, "edit", executed_size="")
+        self.assertEqual(self.row(a)["executed_size"], "400")
+        self.act(a, UGM, 1, "return")
+        self.assertNotIn("executed_size", self.row(a))
+        self.assertEqual(self.row(b)["executed_size"], "1000")
+
+    def test_legacy_execution_keeps_booked_size_until_delta_is_reopened(self):
+        self.prepare()
+        identifier = self.add("1000")
+        self.delta(identifier, "38.46", "210")
+        self.act(identifier, UGM, 2)
+        self.act(identifier, APS, 3, "confirm", cross=".30", cross_side="Bid")
+        stored = self.row(identifier)
+        stored.pop("executed_size")
+        stored["revenue"] = "101.80"
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute("UPDATE TRADES_OPC SET ALLOCATIONS_JSON=?", (json.dumps([stored]),))
+        self.assertEqual((self.row(identifier)["executed_size"], self.row(identifier)["revenue"]), ("1000", "101.80"))
+        for step in (4, 3, 2):
+            self.act(identifier, MASTER, step, "return")
+        self.assertEqual(self.row(identifier)["executed_size"], "500")
+
     def test_full_workflow_and_late_allocations(self):
         self.assertEqual(statuses(self.path), {})
         self.prepare()
         a, b = self.add(), self.add("150000")
         self.assertEqual(self.row(a)["requested"], "42000")
-        self.delta(a, "38,4600", "1")
+        self.delta(a, "38,4600", "21000")
         self.assertEqual(self.row(a)["size"], "100000")
+        self.assertEqual(self.row(a)["executed_size"], "50000")
         self.assertEqual(self.row(a)["state"], STATES[2])
         self.delta(b, "38,4000", "63000")
         for identifier in (a, b):
@@ -238,8 +280,8 @@ class ExecutionWorkflowTests(unittest.TestCase):
         self.act(b, APS, 3)
         self.assertEqual(statuses(self.path), {"1": "Completed"})
         rows = self.read()["allocations"]
-        self.assertEqual([r["revenue"] for r in rows], ["10180.00", "16050.00"])
-        self.assertEqual(metrics(rows), (Decimal("250000"), 2, Decimal("0.1049"), Decimal("26230.00")))
+        self.assertEqual([r["revenue"] for r in rows], ["5090.00", "16050.00"])
+        self.assertEqual(metrics(rows), (Decimal("200000"), 2, Decimal("0.1057"), Decimal("21140.00")))
         with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.execute("UPDATE RFQ SET RFQ_JSON=NULL, STR_RESPONSE=NULL WHERE RFQ_ID=1")
             self.assertEqual({v[0] for v in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")},
@@ -295,7 +337,7 @@ class ExecutionWorkflowTests(unittest.TestCase):
         identifier = execution["allocations"][0]["id"]
         self.act(identifier, APS, 0, "confirm", account="00012", size="100000")
         self.assertEqual(self.row(identifier)["requested"], "42000")
-        self.delta(identifier, "38.46", "42")
+        self.delta(identifier, "38.46", "42000")
         self.act(identifier, UGM, 2, "return")
         stale = {identifier: self.row(identifier)["version"]}
         changes = {identifier: {"average": "39.10"}}
@@ -329,7 +371,7 @@ class ExecutionWorkflowTests(unittest.TestCase):
         self.prepare(size=None)
         a, b = self.add(), self.add("150000")
         for identifier, average, cross in ((a, "38.46", ".3000"), (b, "38.40", ".3200")):
-            self.delta(identifier, average, "1")
+            self.delta(identifier, average, self.row(identifier)["requested"])
             final = self.row(identifier)["final"]
             self.assertEqual((final["leg_0_strike"], final["leg_1_strike"], final["leg_2_strike"], final["leg_2_level"]),
                              ("42.3500", "53.9000", "34.6500", "28.8800"))
@@ -407,7 +449,7 @@ class ExecutionWorkflowTests(unittest.TestCase):
         self.act(draft["id"], MASTER, 0, "delete")
         a, b = self.add(), self.add()
         for identifier in (a, b):
-            self.delta(identifier, "38.5", "1")
+            self.delta(identifier, "38.5", "42000")
             self.act(identifier, UGM, 2)
         self.act(a, APS, 3, "edit", cross=".30", cross_side="Bid")
         versions = {r["id"]: r["version"] for r in self.read()["allocations"]}
@@ -431,11 +473,16 @@ class ExecutionWorkflowTests(unittest.TestCase):
 
     def test_grid_dynamic_columns_and_read_only_summary(self):
         data = terms()
-        for step in (0, 1):
-            self.assertNotIn("requested", {column.get("field") for column in columns(step, data, True)})
+        accounts = columns(0, data, True)
+        self.assertIn("requested", {column.get("field") for column in accounts})
+        delta = columns(1, data, True)
+        self.assertEqual([col["headerName"] for col in delta], ["APS Account", "Execution Instructions", "Execution Results"])
+        self.assertEqual([col["field"] for col in delta[1]["children"]], ["size", "requested", "delta_type", "limit"])
+        self.assertEqual([col["field"] for col in delta[2]["children"]], ["executed", "average", "balance", "executed_size", "display_status"])
         columns_final = columns(2, data, True)
-        self.assertEqual([c["field"] for c in columns_final[0]["children"]], ["account", "size", "executed", "average"])
+        self.assertEqual([c["field"] for c in columns_final[0]["children"]], ["account", "size", "executed_size", "executed", "average"])
         self.assertFalse(columns_final[0]["children"][2].get("editable"))
+        self.assertEqual(columns_final[1]["children"][0]["context"]["executionDigits"], 2)
         self.assertEqual(len(columns_final), 6)
         self.assertEqual([c["field"] for c in columns_final[3]["children"]],
                          ["leg_2_strike", "leg_2_level", "leg_2_rebate"])
@@ -443,7 +490,9 @@ class ExecutionWorkflowTests(unittest.TestCase):
         cross_status = cross_columns[-1]
         self.assertEqual(cross_status["pinned"], "right")
         self.assertEqual(cross_status["minWidth"], cross_status["maxWidth"])
-        self.assertTrue(all(c["flex"] for c in cross_columns[:-1]))
+        by_field = {column["field"]: column for column in cross_columns}
+        self.assertEqual((by_field["mm_display"]["width"], by_field["cross"]["width"]), (105, 78))
+        self.assertGreaterEqual(by_field["average"]["minWidth"], 110)
         summary_columns = columns(4, data, False)
         self.assertFalse(any(c.get("editable") for c in summary_columns))
         self.assertTrue({"mm_display", "unit_revenue", "revenue"}.isdisjoint(c["field"] for c in summary_columns))

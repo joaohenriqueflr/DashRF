@@ -27,6 +27,23 @@ dagcomponentfuncs.SideBadge = function (props) {
 
 window.dashAgGridComponentFunctions = dagcomponentfuncs;
 
+const rfqGridFunctions = window.dashAgGridFunctions = window.dashAgGridFunctions || {};
+
+rfqGridFunctions.isRfqArchiveDayStart = function ({data, node, api}) {
+    if (!data?.rfq_archive_day || !(node.rowIndex > 0)) return false;
+    const previousDay = api.getDisplayedRowAtIndex(node.rowIndex - 1)?.data?.rfq_archive_day;
+    return Boolean(previousDay && previousDay !== data.rfq_archive_day);
+};
+
+rfqGridFunctions.refreshRfqArchiveDividers = function ({api}) {
+    const first = api.getDisplayedRowAtIndex(0)?.data;
+    if (!first || !Object.hasOwn(first, 'rfq_archive_day')) return;
+    // A sorted or filtered row can keep its data while its visible predecessor changes.
+    requestAnimationFrame(() => {
+        if (!api.isDestroyed()) api.redrawRows();
+    });
+};
+
 window.dashMantineFunctions = window.dashMantineFunctions || {};
 window.dashMantineFunctions.formatExposure = function (value) {
     if (value === null || value === undefined || Number.isNaN(value)) {
@@ -109,23 +126,35 @@ dagcomponentfuncs.RfqQuoteFormatBadge = function (props) {
 };
 
 dagcomponentfuncs.RfqQuoteCell = function (props) {
-    if (!props.value || props.value === "--") {
-        return props.value || null;
+    var missing = !props.value || props.value === "--";
+    var parts = missing ? [] : String(props.value).split("|");
+    var quote = parts[0]?.trim();
+    if (props.showYieldPercent && /^[+-]?(?:\d[\d,]*(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(quote)) {
+        quote += "%";
     }
-    var parts = props.value.toString().split("|");
-    var quote = parts[0] || "";
-    var time = parts[1] || "";
+    var size = props.data?.quote_sizes?.[props.colDef?.field];
+    var details = [size, parts[1]].filter(Boolean).join(" · ");
+    var classes = "rfq-quote-stack" + (missing ? " rfq-quote-missing" : "");
+    var attributes = {className: classes};
+    if (props.openQuoteEditor && props.data) {
+        var maker = props.colDef.headerName;
+        var label = (missing ? "New quote" : "Edit response") + " · " + maker;
+        attributes.type = "button";
+        attributes.title = label;
+        attributes["aria-label"] = [label, quote, details].filter(Boolean).join(" · ");
+        attributes["aria-haspopup"] = "dialog";
+        attributes.onClick = function (event) {
+            event.stopPropagation();
+            props.setData({action: "corporate-quote", rfq_id: props.data.rfq_id, maker: maker});
+        };
+    } else if (missing) {
+        attributes["aria-label"] = "No quote";
+    }
     return React.createElement(
-        "div",
-        { className: "rfq-quote-stack" },
-        React.createElement("span", { className: "rfq-quote-main" }, quote),
-        time
-            ? React.createElement(
-                  "span",
-                  { className: "rfq-quote-time" },
-                  time
-              )
-            : null
+        attributes.type ? "button" : missing ? "span" : "div",
+        attributes,
+        missing ? "—" : React.createElement("span", {className: "rfq-quote-main"}, quote),
+        details ? React.createElement("span", {className: "rfq-quote-time", title: details}, details) : null
     );
 };
 
@@ -249,6 +278,173 @@ window.dashAgGridFunctions.rfqLimitHighlight = function (params) {
     var dc = (window.dash_clientside = window.dash_clientside || {});
     dc.rfq = dc.rfq || {};
 
+    var rfqAudio;
+    function unlockRfqAudio(event) {
+        if (rfqAudio?.state === "running" || !event.target.closest) return;
+        if (event.target.closest("#rfq-sound-control") ||
+            (event.target.closest("#rfq-page") && document.querySelector("#rfq-sound-control input:checked"))) {
+            var Audio = window.AudioContext || window.webkitAudioContext;
+            if (Audio) {
+                rfqAudio = rfqAudio || new Audio();
+                rfqAudio.resume().catch(function () {});
+            }
+        }
+    }
+    document.addEventListener("keydown", unlockRfqAudio);
+    document.addEventListener("change", async function (event) {
+        if (!event.target.matches?.("#rfq-desktop-control input")) return;
+        var status = "";
+        if (event.target.checked) {
+            var DesktopNotification = window.Notification;
+            if (!window.isSecureContext || !DesktopNotification) {
+                status = "Desktop alerts are unavailable in this browser or connection.";
+            } else if (DesktopNotification.permission !== "granted") {
+                try {
+                    if (DesktopNotification.permission !== "denied") await DesktopNotification.requestPermission();
+                    if (DesktopNotification.permission !== "granted") status = "Allow notifications in your browser settings.";
+                } catch (_) {
+                    status = "Could not enable desktop alerts.";
+                }
+            }
+        }
+        dc.set_props("rfq-desktop-status", {children:status});
+        if (status) dc.set_props("rfq-desktop-enabled", {checked:false});
+    });
+    document.addEventListener("click", function (event) {
+        unlockRfqAudio(event);
+        if (event.defaultPrevented || event.target.closest("button")) return;
+        var toast = event.target.closest(".rfq-new-toast");
+        var link = event.target.closest(".rfq-notice-link") || (toast && toast.querySelector(".rfq-notice-link"));
+        if (!link) return;
+        event.preventDefault();
+        openNotice({id:Number(link.dataset.rfqId), kind:link.dataset.rfqKind, broker:link.dataset.rfqBroker, key:link.dataset.rfqKey});
+    });
+
+    function openNotice(target) {
+        dc.set_props("rfq-notice-click", {data:{...target, at:Date.now()}});
+    }
+
+    if (window.navigator?.serviceWorker) {
+        window.navigator.serviceWorker.addEventListener("message", function (event) {
+            if (event.data?.type === "kratos-rfq-notice") openNotice(event.data.target);
+        });
+    }
+
+    async function claimNotice(channel, key) {
+        function claim() {
+            try {
+                const storage = window.localStorage;
+                if (!storage) return true;
+                const name = "kratos:rfq-notice:" + channel;
+                const recent = JSON.parse(storage.getItem(name) || "{}");
+                const now = Date.now();
+                if (recent[key] && now - recent[key] < 172800000) return false;
+                for (const event in recent) if (now - recent[event] >= 172800000) delete recent[event];
+                recent[key] = now;
+                storage.setItem(name, JSON.stringify(recent));
+            } catch (_) {
+                return true;
+            }
+            return true;
+        }
+        const locks = window.navigator?.locks;
+        return locks ? locks.request("kratos:rfq-notice:" + channel, claim) : claim();
+    }
+
+    dc.rfq.showRfqToasts = async function (cards, enabled) {
+        if (!enabled || !cards?.length) return dc.no_update;
+        const claimed = [];
+        for (const card of cards) {
+            if (await claimNotice("toast", card.props.id)) claimed.push(card);
+        }
+        return claimed.length ? claimed : dc.no_update;
+    };
+
+    dc.rfq.playNewRfqSound = async function (signal, enabled) {
+        if (!enabled || !signal?.length || !rfqAudio || rfqAudio.state !== "running") return dc.no_update;
+        let play = false;
+        for (const key of signal) if (await claimNotice("sound", key)) play = true;
+        if (!play) return dc.no_update;
+        var oscillator = rfqAudio.createOscillator();
+        var volume = rfqAudio.createGain();
+        var time = rfqAudio.currentTime;
+        oscillator.frequency.value = 700;
+        volume.gain.setValueAtTime(0.0001, time);
+        volume.gain.exponentialRampToValueAtTime(0.13, time + 0.02);
+        volume.gain.exponentialRampToValueAtTime(0.0001, time + 0.18);
+        oscillator.connect(volume);
+        volume.connect(rfqAudio.destination);
+        oscillator.start(time);
+        oscillator.stop(time + 0.18);
+        return signal;
+    };
+
+    dc.rfq.showDesktopRfqNotices = async function (entries, enabled) {
+        const DesktopNotification = window.Notification;
+        if (!enabled || !entries?.length || DesktopNotification?.permission !== "granted") return dc.no_update;
+        const claimed = [];
+        for (const entry of entries) {
+            if (!await claimNotice("desktop", entry.key || entry.id)) continue;
+            const target = {id:entry.id, kind:entry.kind || "new", broker:entry.broker, key:entry.key};
+            const options = {body:entry.body || ("RFQ " + entry.label), tag:"kratos-rfq-" + (entry.key || entry.id),
+                icon:"/assets/kratos-notification.png", silent:true, data:target};
+            const title = "Kratos · " + entry.title;
+            const workers = window.navigator?.serviceWorker;
+            if (workers && DesktopNotification.maxActions > 0) {
+                try {
+                    const registration = await workers.register("/rfq-notification-worker.js", {scope:"/rfq"});
+                    const ready = registration.active ? registration : await Promise.race([
+                        workers.ready,
+                        new Promise(resolve => window.setTimeout(() => resolve(null), 1500)),
+                    ]);
+                    if (ready?.scope !== registration.scope) throw new Error("RFQ notification worker is unavailable.");
+                    await ready.showNotification(title, {...options, actions:[{action:"open", title:entry.button}]});
+                    claimed.push(entry.id);
+                    continue;
+                } catch (_) {
+                    // Fall back to a clickable system notification in this tab.
+                }
+            }
+            try {
+                const toast = new DesktopNotification(title, options);
+                toast.onclick = function () {
+                    window.focus();
+                    openNotice(target);
+                    toast.close();
+                };
+                claimed.push(entry.id);
+            } catch (_) {
+                dc.set_props("rfq-desktop-status", {children:"Could not show desktop alerts."});
+            }
+        }
+        return claimed.length ? claimed : dc.no_update;
+    };
+
+    dc.rfq.focusNewRfq = async function (target, rows, tab, active, focused) {
+        if (!target || target.tab !== tab || target.active !== active || target.at === focused ||
+            !(rows || []).some(function (row) { return row.rfq_id === target.id; })) return dc.no_update;
+        try {
+            var api = await window.dash_ag_grid.getApiAsync("rfq-grid");
+            // Dash may deliver rowData before AG Grid has committed its new row nodes.
+            for (var attempt = 0; attempt < 12; attempt++) {
+                var node = api.getRowNode(String(target.id));
+                if (node) {
+                    if (node.rowIndex == null && api.isAnyFilterPresent()) api.setFilterModel(null);
+                    if (node.rowIndex != null) {
+                        document.getElementById("rfq-grid")?.scrollIntoView({block:"nearest"});
+                        api.ensureNodeVisible(node, "middle");
+                        api.flashCells({rowNodes:[node], flashDuration:1100});
+                        return target.at;
+                    }
+                }
+                await new Promise(function (resolve) { window.requestAnimationFrame(resolve); });
+            }
+        } catch (_) {
+            return dc.no_update;
+        }
+        return dc.no_update;
+    };
+
     function sameData(left, right) {
         if (left === right || (left == null && right == null)) return true;
         if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
@@ -288,8 +484,15 @@ window.dashAgGridFunctions.rfqLimitHighlight = function (params) {
         }
         var columns = [];
         columnDefs.forEach(function (col) {
-            var field = col && col.field;
-            if (!field || col.hide || field === "actions") {
+            if (!col || col.hide) {
+                return;
+            }
+            if (col.children) {
+                columns.push.apply(columns, getVisibleColumns(col.children));
+                return;
+            }
+            var field = col.field;
+            if (!field || field === "actions") {
                 return;
             }
             columns.push({

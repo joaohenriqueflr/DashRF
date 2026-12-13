@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 import sqlite3
+from statistics import median, quantiles
 from zoneinfo import ZoneInfo
 
 from services.prompts import PromptStore
@@ -17,6 +18,11 @@ ALL = "__all__"
 UNKNOWN = "__unknown__"
 TABLES = {"chats": "UGM_ROUTINE_CHAT", "requests": "AI_REQUEST_LOG"}
 TOKEN_FIELDS = ("INPUT_TOKENS", "OUTPUT_TOKENS", "TOTAL_TOKENS")
+RFQ_ASSETS = {
+    "sovereign": "Fixed Income", "corporate": "Fixed Income", "fixed_income": "Fixed Income",
+    "fx": "FX", "equity": "Equities", "equities": "Equities", "derivatives": "Derivatives",
+}
+QUOTE_IMPORTS = {"NTNB_RUN", "NTNF_RUN", "CREDIT_RUN"}
 REQUEST_COLUMNS = (
     "LOG_ID", "FEATURE", "FORM_TYPE", "USERNAME", "DT_STARTED", "DT_FINISHED",
     "STATUS", "MODEL", "PROMPT_ID", "PROMPT_VERSION", *TOKEN_FIELDS,
@@ -85,6 +91,17 @@ def day_bounds(start, end):
     return lower.isoformat(), upper.isoformat()
 
 
+def usage_attribution(feature, form):
+    """Classify from logged form codes, without reading request or response text."""
+    if feature == "rfq" or form in {"derivatives_classification", "derivatives_rfq_text"}:
+        return RFQ_ASSETS.get(form, "Derivatives" if form.startswith("derivatives_") else "Unclassified"), "RFQ"
+    if feature == "routines":
+        return ("Fixed Income", "Quotes import") if form in QUOTE_IMPORTS else ("Unclassified", "Routine chat")
+    if feature == "activity_maintenance":
+        return "Unclassified", "Activity maintenance"
+    return "Unclassified", feature
+
+
 class AIMaintenanceService:
     def __init__(self, database_path, *, clock=None):
         self.database_path = Path(database_path)
@@ -112,8 +129,19 @@ class AIMaintenanceService:
     def exists(conn, table):
         return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone())
 
+    def identity(self, user):
+        """Resolve the same signed identity used by routing and account login."""
+        from flask import current_app, has_request_context
+
+        if has_request_context() and current_app.config.get("DASHRF_PROFILE_ACCESS"):
+            from services.access import current_profile
+
+            return current_profile(user, self.database_path)
+        return user
+
     def authorized(self, user):
-        """Use the app's active master identity, rechecking its database role."""
+        """Recheck the authenticated master identity and its current database role."""
+        user = self.identity(user)
         if not isinstance(user, dict) or not user.get("user") or user.get("role") != "master":
             return False
         try:
@@ -383,7 +411,62 @@ class AIMaintenanceService:
                     row["WORKLOAD"] = scope_value(row["FEATURE"], row["FORM_TYPE"])
                     row["ROUTINE_NAME"] = (names.get(row["FORM_TYPE"], row["FORM_TYPE"]) if row["FEATURE"] == "routines"
                                            else row["FORM_TYPE"] + " · " + row["FEATURE"])
-            return {**summary, "selected": selected_total, **grouped, "trend": trend}
+            paths = {}
+            for row in grouped["user_routines"]:
+                tokens = row["TOTAL_TOKENS"]
+                if tokens is None or tokens <= 0:
+                    continue
+                asset, activity = usage_attribution(row["FEATURE"], row["FORM_TYPE"])
+                key = (asset, activity, row["USERNAME"] or "Unattributed")
+                paths[key] = paths.get(key, 0) + tokens
+            flow = [{"asset": asset, "activity": activity, "user": username, "tokens": tokens}
+                    for (asset, activity, username), tokens in sorted(paths.items())]
+            return {**summary, "selected": selected_total, **grouped, "trend": trend, "flow": flow}
+
+    def usage_calendar(self, as_of, *, user=ALL, workload=ALL):
+        filters = {"start": usage_start(as_of, "YTD").isoformat(), "end": as_of, "user": user, "workload": workload}
+        where, params = self._where("requests", filters)
+        with self.connection() as conn:
+            if not self.exists(conn, "AI_REQUEST_LOG"):
+                return []
+            return [dict(row) for row in conn.execute(f"""SELECT substr(LOCAL_STAMP(DT_STARTED),1,10) AS day,
+                SUM(TOTAL_TOKENS) AS tokens, COUNT(CASE WHEN RECORD_TYPE='REQUEST' THEN 1 END) AS calls,
+                COUNT(CASE WHEN RECORD_TYPE='REQUEST' AND TOTAL_TOKENS IS NULL THEN 1 END) AS unreported
+                FROM AI_REQUEST_LOG r WHERE {where} GROUP BY day ORDER BY day""", params)]
+
+    def usage_reliability(self, as_of, *, user=ALL, workload=ALL, period="MTD"):
+        start = usage_start(as_of, period).isoformat()
+        filters = {"start": start, "end": as_of, "user": user, "workload": workload}
+        where, params = self._where("requests", filters)
+        by_model = {}
+        statuses = ("completed", "failed", "invalid_response", "running")
+        outcomes = {status: {"status": status, "calls": 0, "reported": 0, "tokens": None} for status in statuses}
+        with self.connection() as conn:
+            if self.exists(conn, "AI_REQUEST_LOG"):
+                rows = conn.execute(f"""SELECT MODEL, STATUS, TOTAL_TOKENS, DT_STARTED, DT_FINISHED
+                    FROM AI_REQUEST_LOG r WHERE {where} AND RECORD_TYPE='REQUEST'""", params)
+                for row in rows:
+                    status = row["STATUS"]
+                    item = outcomes[status]
+                    item["calls"] += 1
+                    if row["TOTAL_TOKENS"] is not None:
+                        item["reported"] += 1
+                        item["tokens"] = (item["tokens"] or 0) + row["TOTAL_TOKENS"]
+                    if status == "completed":
+                        first = parse_stamp(row["DT_STARTED"])
+                        last = parse_stamp(row["DT_FINISHED"])
+                        if first and last and last >= first:
+                            model = (row["MODEL"] or "").strip() or "Unknown model"
+                            by_model.setdefault(model, []).append((last - first).total_seconds())
+        timings = [
+            {"model": model, "calls": len(times), "median": median(times),
+             "p95": quantiles(times, n=20, method="inclusive")[-1] if len(times) > 1 else times[0]}
+            for model, times in sorted(by_model.items())
+        ]
+        return {"start": start, "end": as_of, "models": timings, "outcomes": list(outcomes.values()),
+                "calls": sum(item["calls"] for item in outcomes.values()),
+                "reported": sum(item["reported"] for item in outcomes.values()),
+                "errors": outcomes["failed"]["calls"] + outcomes["invalid_response"]["calls"]}
 
     def prompt(self, prompt_id):
         with self.connection() as conn:
@@ -401,6 +484,7 @@ class AIMaintenanceService:
                 ORDER BY VERSION DESC""", (row["FEATURE"], row["PROMPT_KEY"]))]
 
     def activate_prompt(self, prompt_id, instructions, model, comment, *, user):
+        user = self.identity(user)
         if not self.authorized(user):
             raise PermissionError("Active master access is required to activate a prompt.")
         row = self.prompt(prompt_id)

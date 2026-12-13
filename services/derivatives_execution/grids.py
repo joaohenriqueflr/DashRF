@@ -20,8 +20,8 @@ def display_number(value, digits=4):
     return "—" if value in (None, "") else f"{rounded(decimal_value(value), digits):,.{digits}f}"
 
 
-def premium(value, side):
-    return display_number(value) + (" " + side if side else "")
+def premium(value, side, digits=4):
+    return display_number(value, digits) + (" " + side if side else "")
 
 
 def sum_field(rows, field):
@@ -30,7 +30,7 @@ def sum_field(rows, field):
 
 def metrics(rows):
     completed = [row for row in rows if row["state"] == STATES[-1]]
-    size = sum_field(completed, "size")
+    size = sum_field(completed, "executed_size")
     gross = sum_field(completed, "revenue")
     return size, len(completed), rounded(gross / size) if size else None, gross
 
@@ -66,40 +66,52 @@ def row_action_column(return_to=None, *, completed_only=False, pinned=True):
 
 def columns(step, strategy, writable, *, empty_accounts=False):
     account = col("account", "APS Account", edit=writable and step == 0, pin=step in (1, 2), width=120 if step in (0, 3) else 110)
-    size = col("size", "Size", digits=0, edit=writable and step == 0, pin=step == 2, width=(120, 105, 105, 120, 110)[step])
+    size = col("size", "Option Size" if step == 0 else "Requested Size", digits=0,
+               edit=writable and step == 0, pin=step == 2, width=100)
+    filled_size = col("executed_size", "Executed Size", digits=0, edit=writable and step == 1, pin=step == 2, width=100)
+    requested = col("requested", "Trade Delta", digits=0, width=90)
     delta_type = col("delta_type", "Delta Execution" if step == 0 else "Execution Method", edit=writable and step == 0,
                      choices=ACCOUNT_TYPE_LABELS.values(), width=140 if step == 0 else 120)
     limit = col("limit", "Limit Price", edit=writable and step == 0, digits=4, width=110 if step == 0 else 95)
-    average = col("average", "Delta Avg. Price", edit=writable and step == 1, digits=4, pin=step == 2,
+    average = col("average", "Delta Avg. Price", edit=writable and step == 1, digits=4 if step < 2 else 2, pin=step == 2,
                   width=100 if step == 2 else 110)
     average["wrapHeaderText"] = True
-    if step == 2:
-        average["valueFormatter"] = {"function": "executionNumber(params, params.node.rowPinned === 'top' ? 2 : 4, true)"}
     executed = col("executed", "Executed Delta", edit=writable and step == 1, digits=0, width=125 if step == 1 else 120)
-    mm = col("mm_display", "MM Premium", extra_class="ex-reference", width=150 if step == 3 else 130)
+    mm = col("mm_display", "MM Premium", extra_class="ex-reference", width=105)
     state = col("display_status", "Status", width=155 if step == 4 else 110)
     state.update(flex=1, cellRenderer="ExecutionStatusCell", tooltipField="display_status")
     if step == 0:
+        cross_delta = col("cross_delta_with_mm", "Cross delta w/ mkt mkr", width=130)
+        cross_delta.update(cellRenderer="agCheckboxCellRenderer", cellDataType="boolean", cellClass="ex-cross-delta",
+                           editable={"function": "executionEditable(params)"} if writable else False,
+                           valueSetter={"function": "executionSetDraftValue(params)"})
         for column, minimum, flex in ((account, 56, 1.1), (size, 42, 0.8), (delta_type, 80, 1.4),
-                                      (limit, 52, 1), (state, 53, 1)):
+                                      (limit, 52, 1), (cross_delta, 103, 1.25), (requested, 66, .9), (state, 53, 1)):
             column.update(minWidth=minimum, flex=flex)
             column["wrapHeaderText"] = True
+        result = [account, size, delta_type, limit, cross_delta, requested, state]
         if empty_accounts:
-            return [account, size, delta_type, limit, state]
-        result = [account, size, delta_type, limit, state]
+            return result
         if writable:
             result.append(row_action_column())
         return result
     if step == 1:
-        balance = col("balance", "Balance", digits=0, width=105)
+        balance = col("balance", "Delta Balance", digits=0, width=78)
         balance["cellClassRules"] = {"ex-attention": "params.value != null && Number(params.value) !== 0"}
-        return [account, size, delta_type, limit, executed, average, balance, state]
+        for column, minimum in ((account, 82), (size, 73), (requested, 66), (delta_type, 94), (limit, 65),
+                                (executed, 71), (average, 90), (balance, 61), (filled_size, 73), (state, 88)):
+            column.update(minWidth=minimum, flex=1, wrapHeaderText=True)
+        instructions = group("Execution Instructions", size, requested, delta_type, limit)
+        results = group("Execution Results", executed, average, balance, filled_size, state)
+        instructions["headerClass"] = "ex-delta-instructions"
+        results["headerClass"] = "ex-delta-results"
+        return [account, instructions, results]
     if step == 2:
-        for column, width in ((account, 70), (size, 57), (average, 62)):
-            column.update(width=width, minWidth=width)
+        for column, width in ((account, 70), (size, 68), (filled_size, 68), (average, 72)):
+            column.update(width=width, minWidth=width, wrapHeaderText=True)
         executed.update(headerName="Delta Exec.", width=64, minWidth=64, pinned="left", wrapHeaderText=True)
         state.update(minWidth=75, flex=1.2, suppressSpanHeaderHeight=True)
-        base = [group("Allocation", account, size, executed, average)]
+        base = [group("Allocation", account, size, filled_size, executed, average)]
         linked = linked_final_fields(strategy)
         for index, leg in enumerate(strategy["legs"]):
             title = f"L{index + 1} · {leg['direction']} {leg['option']}" + (f" {leg['barrier']}" if leg["barrier"] != "None" else "")
@@ -111,7 +123,7 @@ def columns(step, strategy, writable, *, empty_accounts=False):
                 cell_class = "ex-term-number"
                 if not shared and SOLVE_FIELDS.get(leg["solve"]) == key:
                     cell_class += " ex-solve"
-                fields.append(col(field, label, edit=writable and field not in linked[1:], digits=4,
+                fields.append(col(field, label, edit=writable and field not in linked[1:], digits=2,
                                   width=54 if key == "rebate" else 58, extra_class=cell_class))
                 fields[-1]["flex"] = 1
                 if shared:
@@ -127,25 +139,27 @@ def columns(step, strategy, writable, *, empty_accounts=False):
             for column in fields:
                 column["headerTooltip"] = group_def["headerTooltip"]
             base.append(group_def)
-        premium_col = col("mm_premium", "Final Premium", edit=writable, digits=4, width=71, extra_class="ex-term-number")
+        premium_col = col("mm_premium", "Final Premium", edit=writable, digits=2, width=71, extra_class="ex-term-number")
         premium_col.update(flex=1.2, wrapHeaderText=True)
         premium_col.setdefault("cellClassRules", {})["ex-unresolved"] = "params.data?.state === 'AWAITING_FINAL_TERMS' && params.value == null"
         side_col = col("mm_side", "Side", edit=writable, choices=("Bid", "Ask"), width=48, extra_class="ex-term-side")
         side_col["flex"] = 0.8
         return [*base, group("MM Final Premium", premium_col, side_col), state]
     if step == 3:
-        cross = col("cross", "Cross Premium", edit=writable, digits=4, width=130)
+        cross = col("cross", "Cross Premium", edit=writable, digits=2, width=78)
         side = col("cross_side", "Side", edit=writable, choices=("Bid", "Ask"), width=100)
-        fields = [account, size, average, mm, cross, side]
-        for column, minimum, flex in zip(fields, (76, 64, 78, 85, 90, 66), (1, 1, 1.2, 1.3, 1.3, 0.8)):
+        flexible = (account, size, filled_size, average, side)
+        for column, minimum, flex in zip(flexible, (76, 74, 74, 110, 66), (1, 1, 1, 1.2, .8)):
             column.update(minWidth=minimum, flex=flex, wrapHeaderText=True)
+        average["wrapHeaderText"] = False
+        cross["wrapHeaderText"] = True
         state.update(width=88, minWidth=88, maxWidth=88, flex=0, pinned="right",
                      cellClass="ex-cross-status", headerClass="ex-cross-status-header")
-        return [*fields, state]
+        return [account, size, filled_size, average, mm, cross, side, state]
     account["cellRenderer"] = "ExecutionSummaryAccount"
     cross = col("cross_display", "Client Premium", width=125)
-    summary_fields = [account, size, executed, average, cross, state]
-    for column, minimum, flex in zip(summary_fields, (76, 55, 72, 82, 92, 90), (1, .8, 1, 1, 1.2, 1)):
+    summary_fields = [account, size, filled_size, executed, average, cross, state]
+    for column, minimum, flex in zip(summary_fields, (76, 70, 70, 72, 94, 92, 90), (1, .8, .8, 1, 1, 1.2, 1)):
         column.update(minWidth=minimum, flex=flex, wrapHeaderText=True)
     return summary_fields
 
@@ -158,7 +172,7 @@ def reference_row(strategy, quote):
     def value(number, unit):
         if number is None:
             return None
-        return f"{rounded(decimal_value(number)):.4f}" + ("%" if unit == "Percentage" else "")
+        return f"{rounded(decimal_value(number), 2):.2f}" + ("%" if unit == "Percentage" else "")
 
     result = dict(id="quote", account=f"{quote['maker']} Ref.", size=quote["size"],
                   average=stored(rounded(decimal_value(quote["reference"]), 2)) if quote["reference"] is not None else None,
@@ -189,12 +203,12 @@ def grid_rows(data, step, writable):
         if step == 0:
             label = "Draft" if stage == 0 else "Confirmed"
         balance = delta_status = None
-        if row.get("size") is not None:
-            size = decimal_value(row["size"])
+        if row.get("requested") is not None:
+            requested = decimal_value(row["requested"])
             executed = decimal_value(row.get("executed") or "0")
-            balance = stored(size - executed)
-            delta_status = ("Confirmed" if stage > 1 else "Pending" if executed == 0 else
-                            "Partial" if executed < size else "Overfilled" if executed > size else "Filled")
+            balance = stored(requested - executed)
+            delta_status = ("Confirmed" if stage > 1 else "Pending" if row.get("executed") is None else
+                            "Partial" if executed < requested else "Overfilled" if executed > requested else "Filled")
         ready = step < 4 and is_ready(row, step, strategy)
         if step == 1:
             label = delta_status
@@ -205,11 +219,12 @@ def grid_rows(data, step, writable):
         if step == 3 and stage == 3:
             label = "Ready" if ready else "Pending"
         result.append({**row, **final, "delta_type": ACCOUNT_TYPE_LABELS.get(row.get("delta_type")),
+                       "cross_delta_with_mm": row.get("cross_delta_with_mm", False),
                        "confirmed_terms": stage >= 3, "duplicate_account": accounts.get(row["account"], 0) > 1,
                        "balance": balance, "display_status": label,
                        "locked": step < 4 and stage > step, "editable": editable, "ready": ready,
-                       "mm_display": premium(final["mm_premium"], final.get("mm_side")) if final.get("mm_premium") is not None and (step < 4 or stage >= 3) else None,
-                       "cross_display": premium(row["cross"], row.get("cross_side")) if row.get("cross") is not None and (step < 4 or stage == 4) else None})
+                       "mm_display": premium(final["mm_premium"], final.get("mm_side"), 2) if final.get("mm_premium") is not None and (step < 4 or stage >= 3) else None,
+                       "cross_display": premium(row["cross"], row.get("cross_side"), 2) if row.get("cross") is not None and (step < 4 or stage == 4) else None})
     return result
 
 
@@ -218,7 +233,8 @@ def footer(rows, step):
     if step == 0:
         total.update(size=stored(sum_field(rows, "size")), requested=stored(sum_field(rows, "requested")))
     elif step == 4:
-        total.update(size=stored(sum_field(rows, "size")), executed=stored(sum_field(rows, "executed")))
+        total.update(size=stored(sum_field(rows, "size")), executed_size=stored(sum_field(rows, "executed_size")),
+                     executed=stored(sum_field(rows, "executed")))
     return [total] if step in (0, 4) else []
 
 

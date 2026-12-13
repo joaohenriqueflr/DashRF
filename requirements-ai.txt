@@ -7,3 +7,5 @@ truststore>=0.10.0,<1; python_version >= "3.10"
 # At work, install aiaas_auth from the UBS-approved internal package source.
 # UGM Routines: deterministic manual XLSX imports.
 openpyxl>=3.1.0,<4
+# AI Maintenance: native calendar heatmap.
+dash-mantine-components>=2.8.0,<3

@@ -3,6 +3,7 @@ export async function runClipboardChecks() {
     const assert = (await import("node:assert/strict")).default;
     const originals = {window: globalThis.window, document: globalThis.document, React: globalThis.React};
     let state;
+    let clickListener;
     const reset = () => {
         state = {legacy: [], modern: [], prompts: [], mounted: [], focusRestored: 0, legacyResult: true};
         window.isSecureContext = false;
@@ -12,6 +13,7 @@ export async function runClipboardChecks() {
         prompt: (message, text) => { state.prompts.push({message, text}); }};
     globalThis.React = {createElement: (type, props, ...children) => ({type, props, children})};
     globalThis.document = {
+        addEventListener(type, callback) { if (type === "click") clickListener = callback; },
         activeElement: {focus: () => { state.focusRestored += 1; }},
         body: {appendChild: node => state.mounted.push(node),
                removeChild: node => state.mounted.splice(state.mounted.indexOf(node), 1)},
@@ -27,6 +29,74 @@ export async function runClipboardChecks() {
         reset();
         await import(new URL("../assets/dashAgGridComponentFunctions.js", import.meta.url));
         const rfq = window.dash_clientside.rfq;
+        const renderQuote = window.dashAgGridComponentFunctions.RfqQuoteCell;
+        for (const [value, label] of [["4|10:02", "4%"], ["6.25%", "6.25%"], ["IPCA + 7.12%", "IPCA + 7.12%"], ["Pass", "Pass"]]) {
+            assert.equal(renderQuote({value, showYieldPercent: true}).children[0].children[0], label);
+        }
+        assert.equal(renderQuote({value: "--", showYieldPercent: true}).children[0], "—");
+        assert.equal(renderQuote({value: "4"}).children[0].children[0], "4");
+        const {isRfqArchiveDayStart} = window.dashAgGridFunctions;
+        let visible = [{rfq_archive_day:"2024-07-02"}, {rfq_archive_day:"2024-07-02"}, {rfq_archive_day:"2024-07-01"}];
+        const api = {getDisplayedRowAtIndex: index => ({data:visible[index]})};
+        const boundaries = () => visible.map((data, rowIndex) => isRfqArchiveDayStart({data, node:{rowIndex}, api}));
+        assert.deepEqual(boundaries(), [false, false, true]);
+        visible = visible.slice(1);
+        assert.deepEqual(boundaries(), [false, true]);
+        visible.reverse();
+        assert.deepEqual(boundaries(), [false, true]);
+        visible = [{}, {}];
+        assert.deepEqual(boundaries(), [false, false]);
+        let noticeClick;
+        window.dash_clientside.set_props = (id, props) => { noticeClick = {id, ...props.data}; };
+        clickListener({
+            target: {closest: selector => selector === ".rfq-notice-link" ? {dataset:{rfqId:"42"}} : null},
+            preventDefault() {},
+        });
+        assert.equal(noticeClick.id, 42);
+        let desktopNotice;
+        window.Notification = class {
+            static permission = "granted";
+            constructor(title, options) { this.title = title; this.options = options; desktopNotice = this; }
+            close() { this.closed = true; }
+        };
+        window.focus = () => {};
+        assert.deepEqual(await rfq.showDesktopRfqNotices([{id:43, title:"New Derivatives RFQ", label:"42-v2"}], true), [43]);
+        assert.equal(desktopNotice.options.body, "RFQ 42-v2");
+        desktopNotice.onclick();
+        assert.equal(noticeClick.id, 43);
+        assert.equal(desktopNotice.closed, true);
+        window.Notification.permission = "denied";
+        assert.equal(await rfq.showDesktopRfqNotices([{id:44}], true), window.dash_clientside.no_update);
+        const sharedStorage = new Map();
+        window.localStorage = {getItem: key => sharedStorage.get(key), setItem: (key, value) => sharedStorage.set(key, value)};
+        const browserEvents = [{key:"best-88", id:88, title:"Best Quote Available", body:"BEST · Dealer · 1.18%"}];
+        window.Notification.permission = "granted";
+        assert.deepEqual(await rfq.showDesktopRfqNotices(browserEvents, true), [88]);
+        assert.equal(await rfq.showDesktopRfqNotices(browserEvents, true), window.dash_clientside.no_update);
+        let nativeAction;
+        window.Notification.maxActions = 1;
+        window.navigator = {serviceWorker:{
+            register: async () => ({
+                active:true, scope:"https://kratos.test/rfq",
+                showNotification: async (_title, options) => { nativeAction = options; },
+            }),
+        }};
+        const actionable = {key:"cross-89", id:89, title:"Action Required · Cross Required",
+            kind:"cross", button:"Open Cross", body:"APS to define the cross price"};
+        assert.deepEqual(await rfq.showDesktopRfqNotices([actionable], true), [89]);
+        assert.deepEqual(nativeAction.actions, [{action:"open", title:"Open Cross"}]);
+        assert.equal(nativeAction.data.kind, "cross");
+        const node = {rowIndex:2};
+        let focused;
+        window.dash_ag_grid = {getApiAsync: async () => ({
+            getRowNode: id => id === "42" ? node : null,
+            ensureNodeVisible: row => { focused = row; },
+            flashCells: () => {},
+        })};
+        document.getElementById = () => ({scrollIntoView() {}});
+        assert.equal(await rfq.focusNewRfq({id:42, tab:"derivatives", active:true, at:1},
+            [{rfq_id:42}], "derivatives", true, null), 1);
+        assert.equal(focused, node);
         const row = {rfq_id: 42, rfq_copy_text: "offer NTN-B Aug-50 500k BRL D0"};
         const events = [];
         const cell = window.dashAgGridComponentFunctions.RfqActionsCell({data: row, setData: value => events.push(value)});
@@ -101,7 +171,11 @@ export async function runClipboardChecks() {
         const columns = [{field: "id", hide: true}, {headerName: "Security", field: "security"},
                          {headerName: "Best", field: "best_quote"}, {field: "actions"}];
         const data = [{security: "Test bond", best_quote: "6.40|10:02"}];
-        const gridCopy = rfq.copyGridToClipboard(1, data, columns);
+        const groups = [
+            {headerName: "RFQ Information", children: [columns[0], columns[1], columns[3]]},
+            {headerName: "Market Maker Quotations", children: [columns[2]]},
+        ];
+        const gridCopy = rfq.copyGridToClipboard(1, data, groups);
         assert.deepEqual(state.legacy, ["Security\tBest\r\nTest bond\t6.40 10:02"]);
         assert.equal((await gridCopy).copied, true);
         state.legacyResult = false;

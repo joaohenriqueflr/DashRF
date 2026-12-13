@@ -67,6 +67,17 @@ def calculate_requested_delta(size, delta_pct):
     return rounded(decimal_value(size) * abs(decimal_value(delta_pct)) / 100, 0)
 
 
+def calculate_executed_size(size, requested, executed, delta_pct):
+    if executed in (None, "") or size in (None, ""):
+        return None
+    size = decimal_value(size)
+    executed = decimal_value(executed)
+    ratio = abs(decimal_value(delta_pct)) / 100
+    if not ratio or executed >= decimal_value(requested):
+        return stored(size)
+    return stored(rounded(min(size, executed / ratio), 0))
+
+
 def nominal(value, unit, reference):
     value = decimal_value(value)
     if unit == "Nominal":

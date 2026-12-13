@@ -178,6 +178,50 @@
         return dc.no_update;
     };
 
+    function destroyWhenDetached(chart) {
+        var observer = new MutationObserver(function () {
+            if (!chart.renderTo.isConnected) {
+                chart.destroy();
+            }
+        });
+        observer.observe(document.body, {childList: true, subtree: true});
+        window.Highcharts.addEvent(chart, "destroy", function () { observer.disconnect(); });
+    }
+
+    function positionDonutTotal() {
+        var center = this.series[0].center;
+        if (!this.donutTotalLabel) {
+            this.donutTotalLabel = this.renderer
+                .text("<b>" + this.options.custom.donutTotal + "</b><br/>tokens")
+                .attr({align: "center"})
+                .css({color: "#334155", fontSize: "13px", pointerEvents: "none"})
+                .add();
+        }
+        this.donutTotalLabel.attr({x: this.plotLeft + center[0], y: this.plotTop + center[1] - 3});
+    }
+
+    dc.highcharts.renderAIUsageChart = function (options, containerId) {
+        delete pendingRenders[containerId];
+        if (!options) {
+            return dc.no_update;
+        }
+        var chartOptions = Object.assign({}, options, {
+            chart: Object.assign({}, options.chart, {
+                events: {load: function () { destroyWhenDetached(this); }}
+            })
+        });
+        if (options.custom && options.custom.donutTotal) {
+            chartOptions.chart.events.render = positionDonutTotal;
+            chartOptions.legend = Object.assign({}, options.legend, {
+                events: {itemClick: function () { return false; }}
+            });
+        }
+        window.requestAnimationFrame(function () {
+            renderSpecificChart(containerId, chartOptions);
+        });
+        return dc.no_update;
+    };
+
     dc.highcharts.renderSpreadVolumeChart = function (optionsJson) {
         var options = parseOptions(optionsJson);
         if (!options) {

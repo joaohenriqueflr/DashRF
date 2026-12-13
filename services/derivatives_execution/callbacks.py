@@ -117,7 +117,7 @@ def execute(event, asset, user, edits, row_action, confirmation, _add, _add_firs
         elif action == "fill-delta" and step == 1:
             action = "fill"
             versions = {r["id"]: r["version"] for r in current.values() if r.get("executed") in (None, "")
-                        and r.get("requested") not in (None, "0")}
+                        and r.get("requested") is not None}
         if step == 4 and action != "return":
             raise PreventUpdate
         notes_allowed = (action == "confirm" and can_operate(execution_role(profile), step)
@@ -226,7 +226,8 @@ def header(context, _revision, _poll, opened, user, rendered):
             problem = str(exc)
     execution_status = {"Not started": "Not Started", "In Execution": "In Progress", "Completed": "Completed"}[
         status(data["allocations"], data["id"])]
-    identity = " · ".join(part for part in (f"#RFQ-ID-{data['rfq_id']:04d}#",
+    display_id = original.get("display_id") or f"{data['rfq_id']:04d}"
+    identity = " · ".join(part for part in (f"#RFQ-ID-{display_id}#",
                           f"EX-{data['id']:04d}" if data["id"] else None, original["ticker"], strategy.get("strategy")) if part)
     status_card = html.Span(execution_status, className="ex-pill", **{"data-status": execution_status})
     card = original_card(data) if first else no_update
@@ -298,7 +299,7 @@ def render(context, stage, _revision, _poll, best_source, invalid_edit, opened, 
     else:
         selected = (valid - old_valid) | (old_selection & {r["id"] for r in rows if r["editable"]})
     state = dict(open=context["open"], stage=step, version=data["version"], valid=sorted(valid))
-    row_height, header_height, group_height = 36, 32, 28
+    row_height, header_height, group_height = 36, 42, 28
     grid_options = dict(rowHeight=row_height, headerHeight=header_height, groupHeaderHeight=group_height, stopEditingWhenCellsLoseFocus=True,
                         domLayout="autoHeight" if step == 4 else "normal",
                         singleClickEdit=True, enterNavigatesVerticallyAfterEdit=True, animateRows=False, suppressScrollOnNewData=True,
@@ -319,7 +320,7 @@ def render(context, stage, _revision, _poll, best_source, invalid_edit, opened, 
     if step == 0:
         allocated = sum_field(rows, "size")
         kpis = [stat("Allocated Size", f"{allocated:,.0f}"),
-                stat("Delta Requested", f"{sum_field(rows, 'requested'):,.0f}"),
+                stat("Trade Delta", f"{sum_field(rows, 'requested'):,.0f}"),
                 stat("Allocations", len(rows))]
         original_qty = data["original"]["qty"]
         if rows and original_qty is None:
@@ -341,23 +342,23 @@ def render(context, stage, _revision, _poll, best_source, invalid_edit, opened, 
                 stat("Completed Allocations", f"{complete}/{len(data['allocations'])}")]
         if rows:
             revenue = [stat("Gross Revenue", "R$ " + display_number(gross, 2), signed_class(gross)),
-                       stat("Avg. Unit Revenue", display_number(weighted), signed_class(weighted))]
+                       stat("Avg. Unit Revenue", display_number(weighted, 2), signed_class(weighted))]
     title = SUBTITLES[step]
     copy_label = "Copy Summary" if step == 4 else "Copy Grid"
     can_add = can_operate(role, 0) and (bool(data["id"]) or bool(best_source))
-    header_space = header_height + (group_height if step == 2 else 0) + 16
+    header_space = header_height + (group_height if step in (1, 2) else 0) + 16
     visible_row_count = len(rows) + len(grid_options["pinnedTopRowData"]) + len(grid_options["pinnedBottomRowData"])
     grid_height = f"{min(header_space + row_height * visible_row_count, 360)}px"
     empty_icon, empty_title, empty_message = empty_state(step, can_add)
     delta_pending = sum(row["state"] == STATES[1] for row in rows) if step == 1 else 0
     can_fill_delta = writable and any(row.get("editable") and row.get("executed") in (None, "")
-                                     and row.get("requested") not in (None, "0") for row in rows)
+                                     and row.get("requested") is not None for row in rows)
     completed_guidance = {1: "All available delta executions are confirmed.", 2: "All available final terms are confirmed.",
                           3: "All available crosses are confirmed."}
     if rows and step in completed_guidance and all(row["locked"] for row in rows):
         guidance = completed_guidance[step]
     else:
-        guidance = {1: "Partial execution is permitted. Confirmed delta quantities do not change the original option size.",
+        guidance = {1: "A partial delta fill reduces the suggested option size. You can edit Executed Size before confirming.",
                     2: "Enter all final financial terms in nominal values."}.get(step, "")
     linked = linked_final_fields(strategy) if step == 2 else ()
     linked_info = f"Shared {FIELD_LABELS[linked[0].split('_')[-1]].lower()} · The option legs remain linked." if len(linked) > 1 else ""
@@ -395,10 +396,20 @@ def render(context, stage, _revision, _poll, best_source, invalid_edit, opened, 
             display(writable))
 
 
-@callback(Output("ex-confirm", "disabled"), Input("ex-grid", "selectedRows"), Input("ex-grid", "rowData"))
-def confirm_disabled(selection, rows):
+@callback(Output("ex-confirm", "disabled"), Input("ex-grid", "selectedRows"), Input("ex-grid", "rowData"),
+          Input("ex-grid", "eventData"))
+def confirm_disabled(selection, rows, editor):
     selected = set(selection_ids(selection))
-    return not any(row["editable"] and row["id"] in selected and row["ready"] for row in (rows or []))
+    active = (editor or {}).get("data") or {}
+    for row in rows or []:
+        if not row["editable"]:
+            continue
+        chosen = row["id"] in selected
+        if chosen and row["ready"]:
+            return False
+        if (chosen or not row["ready"]) and active == {key: row[key] for key in ("id", "state", "version")}:
+            return False
+    return True
 
 
 @callback(Output("ex-detail-select", "value"), Output("ex-detail", "children"), Output("ex-final-draft", "data"),

@@ -3,6 +3,14 @@
     const components = window.dashAgGridComponentFunctions = window.dashAgGridComponentFunctions || {};
     const client = window.dash_clientside = window.dash_clientside || {};
 
+    document.addEventListener("mousedown", event => {
+        const button = event.target.closest?.("#ex-confirm");
+        if (button && !button.disabled && dash_ag_grid.getApi("ex-grid")?.getEditingCells().length) {
+            // Keep the editor active until the button's click can submit its value.
+            event.preventDefault();
+        }
+    });
+
     components.DerivativeExecutionButton = function (p) {
         if (!p.data || !p.data.persisted) return null;
         const status = p.value || "Not started";
@@ -24,9 +32,11 @@
         }, React.createElement("path", {d: paths[status]})));
     };
     components.ExecutionStatusCell = function (p) {
+        const lock = p.data?.locked && React.createElement(window.dash_mantine_components.ThemeIcon, {
+            className: "ex-lock", variant: "transparent", color: "gray", size: 14, role: "img", "aria-label": "Locked"
+        }, React.createElement(window.dash_iconify.DashIconify, {icon: "tabler:lock", width: 13, height: 13}));
         return React.createElement("span", {className: "ex-status", "data-state": p.data?.state, "data-label": p.value},
-            p.data?.locked ? React.createElement("span", {className: "ex-lock", role: "img", "aria-label": "Locked"}, "🔒") : null,
-            p.value);
+            React.createElement("span", {className:"ex-status-text"}, p.value), lock || null);
     };
     components.ExecutionDeleteCell = function (p) {
         if (p.node.rowPinned || !(p.completedOnly ? p.data?.state === "COMPLETED" : p.data?.editable)) return null;
@@ -57,6 +67,10 @@
         return edit?.fields?.[p.data?.id]?.includes(p.colDef.field) ? edit.message : null;
     };
 
+    dag.executionActiveEditor = function ({data}) {
+        return data?.editable ? {id: data.id, state: data.state, version: data.version} : null;
+    };
+
     dag.executionSetDraftValue = function (p) {
         if (p.newValue === p.oldValue) return false;
         const field = p.colDef.field;
@@ -74,7 +88,7 @@
     components.ExecutionInputCell = function (p) {
         const editable = dag.executionEditable(p);
         const empty = p.value === null || p.value === undefined || p.value === "";
-        const labels = {executed: "Qty", average: "0.00", account: "Account", size: "Size", limit: "Price"};
+        const labels = {executed: "Qty", executed_size: "Size", average: "0.00", account: "Account", size: "Size", limit: "Price"};
         const pending = p.data?.state === "AWAITING_FINAL_TERMS" &&
             (p.colDef.field.startsWith("leg_") || p.colDef.field === "mm_premium");
         const value = empty && editable ? (labels[p.colDef.field] || (pending ? "Pending" : "—")) : (p.valueFormatted ?? p.value ?? "—");
@@ -109,12 +123,10 @@
 
     dag.executionNumber = function (p, digits, accountFormat) {
         if (p.value === null || p.value === undefined || p.value === "") return "—";
-        if (p.node?.rowPinned === "top" && typeof p.value === "string" && !/^[-+]?\d+(\.\d+)?$/.test(p.value)) return p.value;
-        const match = String(p.value).match(/^(-?)(\d+)(?:\.(\d+))?$/);
-        if (!match) return p.value;
-        const whole = match[2].replace(/\B(?=(\d{3})+(?!\d))/g, accountFormat ? "," : ".");
-        const fraction = (match[3] || "").padEnd(digits, "0").slice(0, digits);
-        return match[1] + whole + (digits ? (accountFormat ? "." : ",") + fraction : "");
+        if (!/^-?\d+(?:\.\d+)?$/.test(String(p.value))) return p.value;
+        return new Intl.NumberFormat(accountFormat ? "en-US" : "pt-BR", {
+            minimumFractionDigits: digits, maximumFractionDigits: digits
+        }).format(p.value);
     };
 
     client.derivativeExecution = {
@@ -122,9 +134,16 @@
             if (!clicks || !context) return client.no_update;
             const api = dash_ag_grid.getApi("ex-grid");
             if (!api) return client.no_update;
+            const cell = api.getEditingCells()[0];
+            const editing = cell && api.getDisplayedRowAtIndex(cell.rowIndex)?.data;
             // Commit the cell editor before reading the edits. Dash's cell event can arrive later.
             api.stopEditing();
-            const rows = api.getSelectedRows().filter(row => row.editable).map(row => ({
+            const selected = api.getSelectedRows().filter(row => row.editable);
+            if (editing?.editable && !editing.ready && Object.keys(editing.executionEdits || {}).length &&
+                !selected.some(row => row.id === editing.id)) {
+                selected.push(editing);
+            }
+            const rows = selected.map(row => ({
                 id: row.id, version: row.version, edits: {...row.executionEdits}
             }));
             return {clicks, open: context.open, stage, rows};

@@ -5,7 +5,7 @@ from datetime import date
 from math import isfinite
 import sqlite3
 
-from services.derivatives_rfq_state import blank, leg
+from services.derivatives_rfq_state import blank, common_maturity, leg
 from services.derivatives_solves import normalize_legacy_solves, validate_forward, validate_solve_groups
 
 MAX_TEXT_LENGTH = 500
@@ -135,9 +135,15 @@ def ensure_derivative_rfq_columns(database_path):
         conn.execute("BEGIN IMMEDIATE")
         columns = {row[1] for row in conn.execute("PRAGMA table_info(RFQ)")}
         if columns:
-            for column in ("RFQ_JSON", "RFQ_STR"):
+            for column, kind in (("RFQ_JSON", "TEXT"), ("RFQ_STR", "TEXT"),
+                                 ("RFQ_ROOT_ID", "INTEGER"), ("RFQ_VERSION", "INTEGER"),
+                                 ("RFQ_PRIORITY", "TEXT DEFAULT 'Normal'")):
                 if column not in columns:
-                    conn.execute(f"ALTER TABLE RFQ ADD COLUMN {column} TEXT")
+                    conn.execute(f"ALTER TABLE RFQ ADD COLUMN {column} {kind}")
+            conn.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_rfq_version
+                ON RFQ (RFQ_ROOT_ID, RFQ_VERSION) WHERE RFQ_ROOT_ID IS NOT NULL
+            """)
 
 
 def validate_fields(data, fields):
@@ -210,6 +216,7 @@ def draft_from_strategy(strategy):
         draft["size_unit"] = ""
     draft["legs"] = [leg(**{key: value for key, value in item.items() if value is not None or key == "maturity"})
                      for item in raw_legs]
+    draft["general_maturity"] = common_maturity(raw_legs)
     if draft["zero"]:
         draft["premium"] = 0
     return draft

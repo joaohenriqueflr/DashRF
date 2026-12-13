@@ -11,9 +11,9 @@ from flask import current_app, has_request_context, redirect, request, session
 
 
 DATABASE_PATH = Path(__file__).resolve().parents[1] / "data" / "fixed_income.db"
-GWM_RESTRICTED_PATHS = ("/fx-trading", "/routines", "/ai-maintenance", "/keys")
+GWM_RESTRICTED_PATHS = ("/fx-trading", "/fx-recon", "/routines", "/ai-maintenance", "/keys")
 GWM_RESTRICTED_MODULES = {
-    "pages.fx_trading", "pages.routines", "pages.routine_overview",
+    "pages.fx_trading", "pages.fx_recon", "pages.routines", "pages.routine_overview",
     "pages.ai_maintenance", "pages.user_keys",
 }
 

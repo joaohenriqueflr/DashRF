@@ -44,16 +44,6 @@ class ActivityMaintenanceService(AIMaintenanceService):
         super().__init__(database_path, clock=clock)
         self.ai_service = ai_service or OpenAIService(database_path=self.database_path)
 
-    def identity(self, user):
-        from flask import current_app, has_request_context
-        if has_request_context() and current_app.config.get('DASHRF_PROFILE_ACCESS'):
-            from services.access import current_profile
-            return current_profile(user, self.database_path)
-        return user
-
-    def authorized(self, user):
-        return super().authorized(self.identity(user))
-
     def _authorize(self, conn, user):
         user = self.identity(user)
         if not isinstance(user, dict) or user.get('role') != 'master' or not conn.execute(

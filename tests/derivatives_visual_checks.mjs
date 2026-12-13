@@ -5,8 +5,10 @@ export async function runDerivativeVisualChecks() {
     const fs = await import('node:fs/promises');
     const element = tag => ({tag,children:[],value:'',listeners:{},appendChild(c){this.children.push(c);},
         addEventListener(k,fn){this.listeners[k]=fn;},reportValidity(){return !this.required||this.value!=='';},focus(){},select(){}});
-    const sandbox = {window:{},React:{createElement:(tag,props,...children)=>({tag,props:props||{},children})},
-        document:{createElement:element},navigator:{}};
+    const listeners = {};
+    const sandbox = {window:{dash_mantine_components:{ThemeIcon:'ThemeIcon'}, dash_iconify:{DashIconify:'DashIconify'}},
+        React:{createElement:(tag,props,...children)=>({tag,props:props||{},children})},
+        document:{createElement:element, addEventListener:(name, handler)=>{listeners[name]=handler;}},navigator:{}};
     vm.runInNewContext(await fs.readFile(new URL('../assets/derivatives_prototype.js',import.meta.url),'utf8'),sandbox);
     const c = sandbox.window.dashAgGridComponentFunctions;
     const text = node => node==null?'':Array.isArray(node)?node.map(text).join(' '):typeof node==='object'?text(node.children):String(node);
@@ -42,10 +44,25 @@ export async function runDerivativeVisualChecks() {
     assert.equal(opened.id, 89);
     const actions = c.DerivativeRowActions({data:{persisted:true,id:89},value:'Completed',setData:v=>opened=v});
     assert.equal(actions.children[0].tag, c.DerivativeRfqView);
-    assert.equal(actions.children[1].props['aria-label'], 'Copy RFQ');
+    assert.equal(actions.children[1].props['aria-label'], 'Share RFQ');
+    assert.equal(actions.children[1].props['aria-haspopup'], 'dialog');
     assert.equal(actions.children[1].children[0].tag, 'svg');
     assert.equal(actions.children[1].props.disabled, true);
     assert.equal(actions.children[2].tag, c.DerivativeExecutionButton);
+    assert.equal(actions.children[3], null);
+    const archivedActions = c.DerivativeRowActions({
+        data:{persisted:true,id:89,closed:true,can_renew:true}, setData:value=>opened=value
+    });
+    assert.equal(archivedActions.children[3].props['aria-label'], 'Refresh RFQ');
+    archivedActions.children[3].props.onClick({stopPropagation(){}});
+    assert.equal(opened.action, 'renew');
+    assert.equal(opened.id, 89);
+    const archive = c.DerivativeRowActions({data:{id:89},canArchive:true,setData:value=>opened=value}).children[4];
+    assert.equal(archive.props['aria-label'], 'Archive RFQ');
+    archive.props.onClick({stopPropagation(){}});
+    assert.equal(opened.action, 'archive');
+    assert.equal(opened.rfq_id, 89);
+    assert.equal(actions.children[4], null);
     assert.equal(c.DerivativeRowActions({data:{persisted:true,id:90}}).children[2], null);
     assert.equal(c.ExecutionDeleteCell({data:{editable:false},node:{}}), null);
     const deleteAllocation = c.ExecutionDeleteCell({data:{editable:true},node:{}});
@@ -65,25 +82,40 @@ export async function runDerivativeVisualChecks() {
         data:{editable:true}, node:{}, valueFormatted:'51.0503', colDef:{field:'leg_1_strike',context:{sharedTerm:true}}
     });
     assert.equal(sharedStrike.props.className, 'ex-linked-cell');
-    const lockedAllocation = c.ExecutionStatusCell({data:{locked:true},value:'Finalized'});
-    assert.equal(lockedAllocation.props['data-label'], 'Finalized');
-    assert.equal(lockedAllocation.children[0].props['aria-label'], 'Locked');
+    const lockedAllocation = c.ExecutionStatusCell({data:{locked:true},value:'Confirmed'});
+    const partialAllocation = c.ExecutionStatusCell({data:{locked:false},value:'Partial'});
+    assert.equal(lockedAllocation.props['data-label'], 'Confirmed');
+    assert.equal(lockedAllocation.children[0].props.className, partialAllocation.children[0].props.className);
+    assert.equal(lockedAllocation.children[1].tag, 'ThemeIcon');
+    assert.equal(lockedAllocation.children[1].props['aria-label'], 'Locked');
+    assert.equal(lockedAllocation.children[1].children[0].props.icon, 'tabler:lock');
     const execution = sandbox.window.dash_clientside.derivativeExecution;
     const noUpdate = {};
     sandbox.window.dash_clientside.no_update = noUpdate;
-    const reopened = {id:'reopened', version:20, editable:true, average:'30.0000'};
+    const reopened = {id:'reopened', version:20, editable:true, ready:false, average:'30.0000'};
+    let activeCell = {rowIndex:0};
+    let prevented = false;
     sandbox.dash_ag_grid = {getApi: () => ({
+        getEditingCells: () => activeCell ? [activeCell] : [],
+        getDisplayedRowAtIndex: () => ({data:reopened}),
         stopEditing: () => sandbox.window.dashAgGridFunctions.executionSetDraftValue({
             colDef:{field:'average'}, data:reopened, oldValue:'30.0000', newValue:'32.50'
         }),
-        getSelectedRows: () => [reopened, {id:'completed', editable:false}]
+        getSelectedRows: () => [{id:'completed', editable:false}]
     })};
+    listeners.mousedown({target:{closest:selector=>selector === '#ex-confirm' ? {disabled:false} : null},
+        preventDefault:()=>{prevented=true;}});
+    assert.equal(prevented, true);
     const confirmation = execution.confirm(1, {open:123}, '1');
     assert.deepEqual(JSON.parse(JSON.stringify(confirmation)), {
         clicks:1, open:123, stage:'1',
         rows:[{id:'reopened', version:20, edits:{average:'32.50'}}]
     });
     assert.equal(reopened.average, '32.50');
+    // Editing a valid account after deselecting it must not select it for confirmation again.
+    reopened.ready = true;
+    assert.equal(execution.confirm(2, {open:123}, '1').rows.length, 0);
+    activeCell = null;
     let editing = [{}];
     sandbox.dash_ag_grid = {getApiAsync:async () => ({getEditingCells:()=>editing})};
     assert.equal(await execution.poll(1,true), noUpdate);
@@ -108,6 +140,7 @@ export async function runDerivativeVisualChecks() {
     assert.equal(toNumber({value:'-1234.5000'},4), '-1.234,5000');
     assert.equal(toNumber({value:'-1234.5000'},4,true), '-1,234.5000');
     assert.equal(toNumber({value:'75,0000%',node:{rowPinned:'top'}},4), '75,0000%');
+    assert.equal(toNumber({value:'42.3060'},2,true), '42.31');
     const copiedFinal = execution.originalText({id:89,underlying:'PETR4',strategy:'Collar',unit:'Nominal',
         reference:'38.4600',size:'100000',size_unit:'Shares',underlying_enabled:false,
         legs:[{...ratio,strike:'42.3060'}], executionTerms:{allocation:'00001',allocationId:'a',executed:'1',
@@ -126,14 +159,41 @@ export async function runDerivativeVisualChecks() {
     assert.equal(opened.maker,'BTG');
     assert.equal(c.DerivativeRfqQuote({maker:'BTG',data:{persisted:true,id:89,quote_makers:[]}}).tag,'div');
     const api = sandbox.window.dash_clientside.derivativeRfq;
-    let rowClipboard;
-    const realCopy = api.copy;
-    api.copy = text => {rowClipboard=text;};
-    const copyAction = c.DerivativeRowActions({data:{id:89, persisted:true, rfq_text:'RFQ #89\nPlease quote PETR4.'}}).children[1];
+    const deadline = '2027-01-10T14:30-03:00';
+    for (const [time, label, state] of [
+        ['13:30:00', '01:00:00', ''], ['14:24:59', '05:01', ''],
+        ['14:25:00', '05:00', 'near'], ['14:29:59', '00:01', 'near'],
+        ['14:30:00', 'Expired', 'expired'],
+    ]) {
+        const timer = api.timerState(deadline, Date.parse('2027-01-10T' + time + '-03:00'));
+        assert.equal(timer.label, label);
+        assert.equal(timer.state, state);
+    }
+    assert.equal(api.timerState(null, Date.now()).label, '—');
+    const priorityOrder = sandbox.window.dashAgGridFunctions.derivativeRfqPriorityOrder;
+    assert.deepEqual(['Normal', 'Urgent', 'High'].sort(priorityOrder), ['Urgent', 'High', 'Normal']);
+    assert.equal(c.DerivativeRfqPriority({value:'High'}).props.title, 'High');
+    const copyAction = c.DerivativeRowActions({
+        data:{id:89, persisted:true, rfq_text:'RFQ #89\nPlease quote PETR4.'}, setData:value=>opened=value
+    }).children[1];
     assert.equal(copyAction.props.disabled,false);
     copyAction.props.onClick({stopPropagation(){}});
-    assert.equal(rowClipboard,'RFQ #89\nPlease quote PETR4.');
-    api.copy = realCopy;
+    assert.equal(opened.action,'share');
+    assert.equal(opened.id,89);
+    const actualCopy = api.copy;
+    let copiedText;
+    api.copy = async value => {copiedText = value; return {copied:true};};
+    sandbox.window.dash_clientside.callback_context = {triggered_id:'dp-share-copy'};
+    assert.equal(await api.copySharedRfq(1, {id:89}, 'Please quote PETR4.'), '✓ RFQ text copied');
+    assert.equal(copiedText, 'Please quote PETR4.');
+    sandbox.window.dash_clientside.callback_context = {triggered_id:'dp-share-context'};
+    assert.equal(await api.copySharedRfq(1, {id:90}, 'Other RFQ.'), '');
+    api.copy = actualCopy;
+    for (const [value, pending] of [[{received_rfq:true}, true], [{received_rfq:false}, false],
+        [{received_rfq:true, value:0}, false], [{received_rfq:true, status:'PASS'}, false]]) {
+        const cell = c.DerivativeRfqQuote({maker:'BTG', value});
+        assert.equal(cell.props.className.includes('dp-quote-awaiting'), pending);
+    }
     const dc=sandbox.window.dash_clientside;
     const workspace = {};
     const submissionOverlay = {hidden:false, focus(){sandbox.document.activeElement=this;}};
@@ -207,9 +267,41 @@ export async function runDerivativeVisualChecks() {
     edit('borrow','general','N/A');
     const readonly={...draft,mode:'VIEW'};
     assert.equal(api.reduceFields(readonly,[{id:id('direction','b'),value:'Buy'}]),null);
+    let maturity = api.reduceFields(draft, [
+        {id:id('maturity','a'), value:'2027-04-16'}, {id:id('maturity','b'), value:'2027-05-21'},
+    ]);
+    const changeMaturity = (leg, value) => {
+        const field = leg === 'general' ? 'general_maturity' : 'maturity';
+        maturity = api.reduceFields(maturity, [{id:id(field,leg), value}]) || maturity;
+    };
+    assert.notEqual(maturity.data.legs[0].maturity, maturity.data.legs[1].maturity);
+    changeMaturity('general', '2027-06-18');
+    changeMaturity('a', '2027-07-16');
+    assert.ok(maturity.data.legs.every(leg => leg.maturity === '2027-06-18'));
+    changeMaturity('general', '2027-08-20');
+    assert.ok(maturity.data.legs.every(leg => leg.maturity === '2027-08-20'));
+    changeMaturity('general', null);
+    assert.ok(maturity.data.legs.every(leg => leg.maturity === '2027-08-20'));
+    changeMaturity('a', '2027-07-16');
+    assert.equal(maturity.data.legs[0].maturity, '2027-07-16');
+    assert.equal(maturity.data.legs[1].maturity, '2027-08-20');
     dc.no_update=Symbol('no_update');
     const updates=[];
     dc.set_props=(id,props)=>updates.push({id,props});
+    const footerIds = [id('quote_deadline'), id('priority')];
+    const footerValues = ['14:30', 'High'];
+    dc.callback_context = {triggered:footerIds.map(field => ({prop_id:JSON.stringify(field)+'.value'}))};
+    const withFooter = api.applyFields(footerValues, [], [], footerIds, [], draft, 'request', []);
+    assert.equal(withFooter.data.quote_deadline, '14:30');
+    assert.equal(withFooter.data.priority, 'High');
+    const viewFooter = api.syncForm({...withFooter, mode:'VIEW'}, null, footerIds, footerValues, [], []);
+    assert.equal(updates.find(update => update.id.field === 'quote_deadline').props.readOnly, true);
+    assert.equal(updates.find(update => update.id.field === 'priority').props.disabled, true);
+    updates.length=0;
+    api.syncForm(draft, null, footerIds, footerValues, [], [], [], [], viewFooter);
+    assert.equal(updates.find(update => update.id.field === 'quote_deadline').props.value, '');
+    assert.equal(updates.find(update => update.id.field === 'priority').props.value, 'Normal');
+    updates.length=0;
     const ids=['a','b'].flatMap(leg=>['solve','strike','level','rebate','premium','side'].map(field=>id(field,leg)));
     const zeros = [{type:'dp-zero',leg:'a'},{type:'dp-zero',leg:'b'}];
     const syncState = api.syncForm(draft,null,ids,ids.map(()=>''),zeros,[false,false]);

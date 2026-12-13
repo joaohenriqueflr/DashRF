@@ -9,7 +9,7 @@ from uuid import uuid4
 from services.derivatives_quotes import execution_quote_terms
 from services.derivatives_solves import SOLVE_FIELDS, UNIT_TYPES, active_solve_legs, apply_solved_value, linked_final_fields
 
-from .calculations import (ZERO, calculate_gross_revenue, calculate_requested_delta,
+from .calculations import (ZERO, calculate_executed_size, calculate_gross_revenue, calculate_requested_delta,
                            decimal_value, final_suggestions, leg_fields, rounded, stored, to_signed_premium)
 from .repository import connect, read_execution, read_rfq, write_execution
 
@@ -151,12 +151,12 @@ def positive(value, label, *, whole=False):
 
 def allocation_event_values(row, step):
     if step == 2:
-        return row.get("final", {}).copy()
+        return {**row.get("final", {}), "executed_size": row.get("executed_size")}
     fields = (
-        ("size", "delta_type", "limit", "requested"),
-        ("requested", "executed", "average"),
+        ("size", "delta_type", "limit", "requested", "cross_delta_with_mm"),
+        ("size", "requested", "executed", "executed_size", "average"),
         (),
-        ("cross", "cross_side", "unit_revenue", "revenue"),
+        ("executed_size", "cross", "cross_side", "unit_revenue", "revenue"),
     )[step]
     return {field: row[field] for field in fields if row.get(field) is not None}
 
@@ -190,10 +190,13 @@ def return_allocations(data, profile, step, rows, note):
     for row in rows:
         row["state"] = STATES[destination]
         row["version"] += 1
-        fields = (("executed", "average"), ("final", "manual"), ("cross", "cross_side"), ("unit_revenue", "revenue"))
+        fields = (("executed", "average", "executed_size", "executed_size_manual"),
+                  ("final", "manual"), ("cross", "cross_side"), ("unit_revenue", "revenue"))
         for downstream_fields in fields[destination:]:
             for field in downstream_fields:
                 row.pop(field, None)
+        if destination == 1:
+            update_executed_size(row, data["quote"])
 
 
 def checked_rows(data, versions, step):
@@ -216,9 +219,15 @@ def numeric_draft(value, label, *, minimum=ZERO, whole=False):
     return stored(number if whole else rounded(number))
 
 
+def update_executed_size(row, quote):
+    if not row.get("executed_size_manual"):
+        row["executed_size"] = calculate_executed_size(
+            row["size"], row["requested"], row.get("executed"), quote["delta_pct"])
+
+
 def edit_fields(data, row, step, changes):
     if step == 0:
-        if set(changes) - {"account", "size", "delta_type", "limit"}:
+        if set(changes) - {"account", "size", "delta_type", "limit", "cross_delta_with_mm"}:
             raise ValueError("Invalid instruction field.")
         if "account" in changes:
             row["account"] = str(changes["account"] or "").strip()[:100]
@@ -236,11 +245,21 @@ def edit_fields(data, row, step, changes):
             if row.get("delta_type") not in PRICE_LIMIT_METHODS:
                 raise ValueError("A price limit applies only to Limit and OTD orders.")
             row["limit"] = numeric_draft(changes["limit"], "Limit")
+        if "cross_delta_with_mm" in changes:
+            if type(changes["cross_delta_with_mm"]) is not bool:
+                raise ValueError("Choose whether to cross delta with the market maker.")
+            row["cross_delta_with_mm"] = changes["cross_delta_with_mm"]
     elif step == 1:
-        if set(changes) - {"executed", "average"}:
+        if set(changes) - {"executed", "average", "executed_size"}:
             raise ValueError("Invalid delta execution field.")
-        for key, value in changes.items():
-            row[key] = numeric_draft(value, "Executed Delta" if key == "executed" else "Delta Avg. Price", whole=key == "executed")
+        for key, label in (("executed", "Executed Delta"), ("average", "Delta Avg. Price"),
+                           ("executed_size", "Executed Size")):
+            if key in changes:
+                row[key] = numeric_draft(changes[key], label, whole=key != "average")
+        if "executed_size" in changes:
+            row["executed_size_manual"] = row["executed_size"] is not None
+        if {"executed", "executed_size"} & changes.keys():
+            update_executed_size(row, data["quote"])
     elif step == 2:
         linked = linked_final_fields(data["original"]["strategy"])
         if set(changes) - (set(row["final"]) - {"adjustment", *linked[1:]}):
@@ -280,8 +299,12 @@ def validate_row(row, step, strategy):
             positive(row.get("limit"), "Limit")
         decimal_value(row.get("requested"), "Requested Delta", minimum=ZERO)
     elif step == 1:
-        positive(row.get("executed"), "Executed Delta", whole=True)
+        if decimal_value(row["requested"]) == ZERO:
+            decimal_value(row.get("executed"), "Executed Delta", minimum=ZERO, whole=True)
+        else:
+            positive(row.get("executed"), "Executed Delta", whole=True)
         positive(row.get("average"), "Delta Avg. Price")
+        positive(row.get("executed_size"), "Executed Size", whole=True)
     elif step == 2:
         final = row["final"]
         linked = linked_final_fields(strategy)
@@ -331,7 +354,8 @@ def apply(path, rfq_id, profile, action, *, step=0, versions=None, fields=None, 
             if data is None:
                 data = read_rfq(conn, rfq_id)
                 data["quote"] = accepted_quote(data, (fields or {}).get("source"))
-            row = dict(id=uuid4().hex, version=0, state=STATES[0], account="", delta_type="Mercado")
+            row = dict(id=uuid4().hex, version=0, state=STATES[0], account="", delta_type="Mercado",
+                       cross_delta_with_mm=False)
             data["allocations"].append(row)
         elif data is None:
             raise ValueError("Add an account before confirming allocations.")
@@ -371,8 +395,9 @@ def apply(path, rfq_id, profile, action, *, step=0, versions=None, fields=None, 
                     row["version"] += 1
             elif action == "fill" and step == 1:
                 for row in rows:
-                    if row.get("executed") in (None, "") and decimal_value(row["requested"]) > 0:
+                    if row.get("executed") in (None, "") and row.get("requested") is not None:
                         row["executed"] = row["requested"]
+                        update_executed_size(row, data["quote"])
                         row["version"] += 1
             elif action in ("fill", "recalculate") and step == 2:
                 for row in rows:
@@ -401,7 +426,7 @@ def apply(path, rfq_id, profile, action, *, step=0, versions=None, fields=None, 
                     if step == 3:
                         row["unit_revenue"], row["revenue"] = calculate_gross_revenue(
                             row["final"]["mm_premium"], row["final"]["mm_side"],
-                            row["cross"], row.get("cross_side"), row["size"])
+                            row["cross"], row.get("cross_side"), row["executed_size"])
                     row["state"] = STATES[step + 1]
                     row["version"] += 1
                     previous_notes = row.setdefault("step_notes", {})

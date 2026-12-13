@@ -5,9 +5,10 @@ import sqlite3
 from contextlib import closing
 
 from services.derivatives_quotes import TERMS_KEY, response_entries
+from services.derivatives_rfq_state import derivative_rfq_label
 from services.derivatives_solves import normalize_legacy_solves
 from services.derivatives_strategy import unpack_strategy
-from .calculations import final_suggestions
+from .calculations import calculate_executed_size, final_suggestions
 
 
 def ensure_schema(path):
@@ -40,6 +41,13 @@ def read_execution(conn, rfq_id):
         quote = json.loads(row["ACCEPTED_QUOTE_JSON"])
         allocations = json.loads(row["ALLOCATIONS_JSON"])
         for allocation in allocations:
+            if "executed_size" not in allocation and allocation.get("size") is not None:
+                if allocation["state"] == "AWAITING_DELTA":
+                    allocation["executed_size"] = calculate_executed_size(
+                        allocation["size"], allocation.get("requested"), allocation.get("executed"), quote["delta_pct"])
+                elif allocation["state"] != "AWAITING_INSTRUCTIONS":
+                    # Preserve option sizes and booked revenue for legacy confirmations.
+                    allocation["executed_size"] = allocation["size"]
             if allocation["state"] != "AWAITING_FINAL_TERMS" or allocation.get("average") is None:
                 continue
             final = allocation.setdefault("final", {})
@@ -78,6 +86,8 @@ def read_rfq(conn, rfq_id):
     original = dict(ticker=row["SEC_NAME"], requester=row["REQUESTER"], maturity=row["DT_MATURITY"],
                     qty=row["QTY"], volume=row["VOLUME"], payload=payload, strategy=strategy, issue=issue,
                     rfq_text=row["RFQ_STR"] if "RFQ_STR" in row.keys() else None)
+    if "RFQ_ROOT_ID" in row.keys() and row["RFQ_ROOT_ID"] is not None:
+        original["display_id"] = derivative_rfq_label(rfq_id, row["RFQ_ROOT_ID"], row["RFQ_VERSION"], padded=True)
     return dict(rfq_id=rfq_id, id=None, version=0, original=original, quote=None, allocations=[], events=[],
                 quote_options=[quote for quote in quotes.values() if quote["terms"].get("status") != "PASS"])
 

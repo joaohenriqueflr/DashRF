@@ -1,0 +1,192 @@
+<div id="rfq-handoff-preview" class="viz-dotted-background">
+  <section class="desk" aria-label="DashRF derivatives handoff example">
+    <header class="appbar"><strong>DashRF</strong><span class="quiet">/</span><span>Request for Quote</span><span class="team">UGM desk</span></header>
+    <main class="workspace">
+      <h2>Derivatives RFQs</h2>
+      <div class="toolbar" role="group" aria-label="Execution queue filter">
+        <button type="button" data-filter="all" aria-pressed="false">All in execution</button>
+        <button type="button" data-filter="team" aria-pressed="true">Needs your team <span class="count">2</span></button>
+      </div>
+      <div class="grid">
+        <div class="grid-head" aria-hidden="true"><span>Trade</span><span>Pending step</span><span>Accounts</span><span>Waiting</span><span></span></div>
+        <div data-row="4812" class="trade">
+          <div><strong>RFQ #4812</strong><small>USD/BRL call spread</small></div><div><strong>Delta</strong><small>UGM</small></div><div>2 accounts</div><div>24 min</div><button type="button" data-open="4812">Open step <span aria-hidden="true">↗</span></button>
+        </div>
+        <div data-row="4817" class="trade">
+          <div><strong>RFQ #4817</strong><small>USD/BRL collar</small></div><div><strong>Structure</strong><small>UGM</small></div><div>1 account</div><div>8 min</div><button type="button" data-open="4817">Open step <span aria-hidden="true">↗</span></button>
+        </div>
+        <div data-row="4809" class="trade" hidden>
+          <div><strong>RFQ #4809</strong><small>USD/BRL put spread</small></div><div><strong>Cross</strong><small>APS</small></div><div>1 account</div><div>5 min</div><button type="button" data-open="4809">Open step <span aria-hidden="true">↗</span></button>
+        </div>
+      </div>
+      <aside class="toast" aria-label="Execution notification">
+        <div class="bell-mark"><i data-lucide="bell" aria-hidden="true"></i></div>
+        <div><strong data-toast-title>APS sent a reminder to UGM</strong><p data-toast-copy>RFQ #4812 · Delta · 2 accounts waiting</p><button type="button" class="link" data-open="4812" data-toast-action>Open execution <span aria-hidden="true">↗</span></button></div>
+        <button type="button" class="dismiss" data-dismiss aria-label="Dismiss notification">×</button>
+      </aside>
+    </main>
+    <div class="overlay" hidden>
+      <dialog aria-labelledby="rfq-handoff-modal-title">
+        <header class="modal-head">
+          <div><h3 id="rfq-handoff-modal-title">RFQ Execution</h3><p data-trade-title></p></div>
+          <button type="button" class="dismiss" data-close aria-label="Close execution modal">×</button>
+        </header>
+        <ol class="steps" aria-label="Execution steps">
+          <li>Accounts<small>APS</small></li><li>Delta<small>UGM</small></li><li>Structure<small>UGM</small></li><li>Cross<small>APS</small></li><li>Summary</li>
+        </ol>
+        <section class="pending" aria-label="Pending work">
+          <h3 data-step-title></h3><p data-instruction></p>
+          <ul data-accounts></ul>
+        </section>
+        <footer class="modal-foot">
+          <span data-feedback role="status"></span>
+          <button type="button" data-ring><i data-lucide="bell" aria-hidden="true"></i> <span data-ring-label></span></button>
+        </footer>
+      </dialog>
+    </div>
+  </section>
+</div>
+<style>
+#rfq-handoff-preview {
+  --canvas: light-dark(#f1f4f9,#131a27);
+  --surface: light-dark(#fff,#1a2435);
+  --ink: light-dark(#15233b,#e7eefb);
+  --quiet: light-dark(#52637d,#a5b6cf);
+  --rule: light-dark(#dbe3ef,#35425a);
+  --blue: light-dark(#194caa,#9abaff);
+  --blue-soft: light-dark(#eaf1ff,#263c65);
+  --shade: light-dark(#162a4a24,#0006);
+  padding: 14px;
+  color: var(--ink);
+  font: 14px/1.45 system-ui, sans-serif;
+}
+#rfq-handoff-preview *, #rfq-handoff-preview *::before, #rfq-handoff-preview *::after { box-sizing: border-box; }
+#rfq-handoff-preview [hidden] { display: none !important; }
+#rfq-handoff-preview .desk { position:relative; border:1px solid var(--rule); border-radius:14px; overflow:hidden; background:var(--canvas); }
+#rfq-handoff-preview .desk:has(.overlay:not([hidden])) { min-height:350px; }
+#rfq-handoff-preview .appbar { display:flex; gap:10px; align-items:center; padding:14px 20px; background:var(--surface); border-bottom:1px solid var(--rule); }
+#rfq-handoff-preview .appbar strong { color:var(--blue); letter-spacing:.02em; }
+#rfq-handoff-preview .team { margin-left:auto; color:var(--quiet); font-size:12px; }
+#rfq-handoff-preview .workspace { display:grid; gap:14px; padding:20px; }
+#rfq-handoff-preview h2, #rfq-handoff-preview h3, #rfq-handoff-preview p { margin:0; font-family:inherit; color:inherit; }
+#rfq-handoff-preview h2 { font-size:23px; letter-spacing:-.025em; }
+#rfq-handoff-preview h3 { font-size:17px; }
+#rfq-handoff-preview button { font:inherit; font-weight:600; color:var(--blue); background:var(--surface); border:1px solid var(--rule); border-radius:7px; padding:6px 10px; }
+#rfq-handoff-preview button[aria-pressed="true"] { background:var(--blue-soft); border-color:var(--blue); }
+#rfq-handoff-preview button:hover { background:var(--blue-soft); }
+#rfq-handoff-preview .toolbar { display:flex; flex-wrap:wrap; gap:8px; }
+#rfq-handoff-preview .count { margin-left:5px; }
+#rfq-handoff-preview .grid { border:1px solid var(--rule); border-radius:9px; overflow:hidden; background:var(--surface); }
+#rfq-handoff-preview .grid-head, #rfq-handoff-preview .trade { display:grid; grid-template-columns:1.65fr 1fr .8fr .6fr auto; align-items:center; gap:10px; padding:11px 13px; }
+#rfq-handoff-preview .grid-head { background:var(--canvas); color:var(--quiet); font-size:12px; font-weight:600; }
+#rfq-handoff-preview .grid-head span:last-child { min-width:95px; }
+#rfq-handoff-preview .trade { border-top:1px solid var(--rule); }
+#rfq-handoff-preview .trade button { white-space:nowrap; }
+#rfq-handoff-preview small, #rfq-handoff-preview .quiet { display:block; color:var(--quiet); }
+#rfq-handoff-preview .toast { justify-self:end; display:flex; align-items:flex-start; gap:11px; max-width:100%; padding:12px; border:1px solid var(--rule); border-left:3px solid var(--blue); border-radius:9px; background:var(--surface); box-shadow:0 4px 14px var(--shade); }
+#rfq-handoff-preview .toast p, #rfq-handoff-preview .modal-head p, #rfq-handoff-preview .pending p { color:var(--quiet); margin-top:2px; }
+#rfq-handoff-preview .bell-mark { display:grid; place-items:center; padding:7px; border-radius:7px; background:var(--blue-soft); color:var(--blue); }
+#rfq-handoff-preview .bell-mark svg, #rfq-handoff-preview [data-ring] svg { width:16px; height:16px; }
+#rfq-handoff-preview .link, #rfq-handoff-preview .dismiss { border:0; padding:3px 5px; }
+#rfq-handoff-preview .link { margin:3px 0 0 -5px; }
+#rfq-handoff-preview .dismiss { font-size:20px; line-height:1; min-width:28px; }
+#rfq-handoff-preview .overlay { position:absolute; inset:0; display:grid; place-items:center; padding:10px; background:var(--shade); }
+#rfq-handoff-preview dialog { position:static; width:min(100%, 540px); margin:0; padding:15px; background:var(--surface); color:var(--ink); border:1px solid var(--rule); border-radius:12px; box-shadow:0 12px 38px var(--shade); }
+#rfq-handoff-preview .modal-head, #rfq-handoff-preview .modal-foot { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; }
+#rfq-handoff-preview .steps { list-style:none; display:grid; grid-template-columns:repeat(5,1fr); gap:4px; padding:0; margin:12px 0; }
+#rfq-handoff-preview .steps li { border-bottom:2px solid var(--rule); padding:5px 2px; text-align:center; font-size:12px; }
+#rfq-handoff-preview .steps [aria-current="step"] { background:var(--blue-soft); color:var(--blue); border-color:var(--blue); font-weight:700; }
+#rfq-handoff-preview .pending ul { display:grid; gap:3px; padding-left:20px; margin:6px 0 0; }
+#rfq-handoff-preview .modal-foot { align-items:center; border-top:1px solid var(--rule); margin-top:12px; padding-top:10px; }
+#rfq-handoff-preview [data-feedback] { color:var(--quiet); }
+#rfq-handoff-preview [data-ring] { display:inline-flex; gap:6px; align-items:center; flex-shrink:0; }
+@media (max-width:580px) {
+  #rfq-handoff-preview { padding:6px; }
+  #rfq-handoff-preview .desk:has(.overlay:not([hidden])) { min-height:390px; }
+  #rfq-handoff-preview .workspace, #rfq-handoff-preview .appbar { padding:11px; }
+  #rfq-handoff-preview .grid-head { display:none; }
+  #rfq-handoff-preview .trade { grid-template-columns:1.25fr 1fr; gap:5px 9px; }
+  #rfq-handoff-preview .trade:first-of-type { border-top:0; }
+  #rfq-handoff-preview .trade button { grid-column:2; grid-row:3; justify-self:start; }
+}
+@media (pointer:coarse) {
+  #rfq-handoff-preview button { min-height:44px; min-width:44px; }
+}
+</style>
+<script>
+(() => {
+  const root = document.getElementById("rfq-handoff-preview");
+  const get = selector => root.querySelector(selector);
+  const trades = {
+    "4812": { name: "USD/BRL call spread", stage: "Delta", team: "UGM", stageIndex: 1, accounts: ["Account 1042", "Account 1178"], work: "Register executed delta quantity and average price." },
+    "4817": { name: "USD/BRL collar", stage: "Structure", team: "UGM", stageIndex: 2, accounts: ["Account 2031"], work: "Review and confirm final structure terms." },
+    "4809": { name: "USD/BRL put spread", stage: "Cross", team: "APS", stageIndex: 3, accounts: ["Account 1160"], work: "Confirm the cross for the pending account." }
+  };
+  const modal = get("dialog");
+  const overlay = get(".overlay");
+  const workspace = get(".workspace");
+  const toast = get(".toast");
+  const feedback = get("[data-feedback]");
+  let selected = null;
+  let opener = null;
+
+  function openTrade(id, button) {
+    const trade = trades[id];
+    selected = id;
+    opener = button;
+    get("[data-trade-title]").textContent = `RFQ #${id} · ${trade.name}`;
+    get("[data-step-title]").textContent = `${trade.stage} · ${trade.team}`;
+    get("[data-instruction]").textContent = trade.work;
+    get("[data-ring-label]").textContent = `Remind ${trade.team}`;
+    get("[data-accounts]").replaceChildren(...trade.accounts.map(account => {
+      const item = document.createElement("li");
+      item.textContent = account;
+      return item;
+    }));
+    root.querySelectorAll(".steps li").forEach((step, index) => {
+      step.removeAttribute("aria-current");
+      if (index === trade.stageIndex) step.setAttribute("aria-current", "step");
+    });
+    feedback.textContent = "";
+    overlay.hidden = false;
+    modal.show();
+    workspace.inert = true;
+    get("[data-close]").focus();
+  }
+
+  function closeTrade() {
+    workspace.inert = false;
+    modal.close();
+    overlay.hidden = true;
+    opener?.focus();
+  }
+
+  root.addEventListener("click", event => {
+    const button = event.target.closest("button");
+    if (!button) return;
+    if (button.dataset.filter) {
+      root.querySelectorAll("[data-filter]").forEach(filter => {
+        filter.setAttribute("aria-pressed", String(filter === button));
+      });
+      get('[data-row="4809"]').hidden = button.dataset.filter === "team";
+    }
+    if (button.dataset.open) openTrade(button.dataset.open, button);
+    if (button.hasAttribute("data-dismiss")) {
+      toast.hidden = true;
+      get('[data-filter="team"]').focus();
+    }
+    if (button.hasAttribute("data-close")) closeTrade();
+    if (button.hasAttribute("data-ring")) {
+      const trade = trades[selected];
+      feedback.textContent = `Reminder preview ready for ${trade.team}.`;
+      get("[data-toast-title]").textContent = `Reminder preview for ${trade.team}`;
+      get("[data-toast-copy]").textContent = `RFQ #${selected} · ${trade.stage} · ${trade.accounts.length} waiting`;
+      get("[data-toast-action]").dataset.open = selected;
+      toast.hidden = false;
+    }
+  });
+  root.addEventListener("keydown", event => {
+    if (modal.open && event.key === "Escape") closeTrade();
+  });
+})();
+</script>

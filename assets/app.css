@@ -550,6 +550,13 @@ body {
         gap: 4px;
     }
 
+    #nav-fx-group .nav-submenu {
+        position: fixed;
+        top: auto;
+        left: 16px;
+        right: 16px;
+    }
+
     .nav-spacer {
         display: none;
     }

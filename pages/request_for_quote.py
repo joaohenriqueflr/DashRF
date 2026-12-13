@@ -41,9 +41,17 @@ from services.derivatives_execution import callbacks as execution_callbacks
 from services.derivatives_execution.layout import layout as derivative_execution_layout
 from services.derivatives_execution.repository import ensure_schema as ensure_execution_schema
 from services.derivatives_prototype import layout as derivatives_prototype_layout, show_grid as show_derivatives_grid
-from services.derivatives_quotes import configured_makers, display_quotes, response_entries
+from services.derivatives_quotes import (
+    RECEIVED_AT_KEY, RECEIVED_KEY, RESPONSE_USER_KEY, configured_makers, display_quotes, migrate_rfq_recipients,
+    quote_edit_role, response_entries,
+)
 from services.rfq_metrics import LOCAL_TZ, overview_metrics
+from services.rfq_notifications import (
+    best_rfq_quote, capture_quote_notices, deadline_value, ensure_notice_schema, execution_notices, local_stamp,
+    new_notice, valid_fixed_quote,
+)
 from services.derivatives_strategy import ensure_derivative_rfq_columns
+from services.derivatives_rfq_state import archive_derivative_rfqs, derivative_rfq_label, rfq_local_date
 
 register_page(__name__, path="/rfq", name="UGM Request for Quote")
 
@@ -353,6 +361,11 @@ def _normalize_response_entries(entries, *, derivatives=False):
     for entry in entries:
         broker_name = str(entry.get("broker name") or "").strip()
         broker_response = str(entry.get("broker_response") or "").strip()
+        received = entry.get(RECEIVED_KEY)
+        if derivatives and broker_name and not broker_response and isinstance(received, bool):
+            normalized.append({**entry, "broker name": broker_name})
+            changed |= entry.get("broker name") != broker_name
+            continue
         if not broker_name or not broker_response:
             changed = True
             continue
@@ -361,8 +374,16 @@ def _normalize_response_entries(entries, *, derivatives=False):
             "broker name": broker_name,
             "broker_response": broker_response,
         }
+        if isinstance(entry.get("quote_size"), dict):
+            normalized_entry["quote_size"] = entry["quote_size"]
         if derivatives and isinstance(entry.get("derivative_quote"), dict):
             normalized_entry.update(derivative_quote=entry["derivative_quote"], quote_revision=entry.get("quote_revision"))
+        if derivatives and isinstance(entry.get(RESPONSE_USER_KEY), str):
+            normalized_entry[RESPONSE_USER_KEY] = entry[RESPONSE_USER_KEY]
+        if derivatives and isinstance(received, bool):
+            normalized_entry[RECEIVED_KEY] = received
+            if isinstance(entry.get(RECEIVED_AT_KEY), str):
+                normalized_entry[RECEIVED_AT_KEY] = entry[RECEIVED_AT_KEY]
         normalized_timestamp = _normalize_iso_minute_timestamp(entry.get("timestamp"))
         if normalized_timestamp:
             normalized_entry["timestamp"] = normalized_timestamp
@@ -403,7 +424,9 @@ def ensure_rfq_schema():
             }
 
             if "RFQ" in tables:
+                ensure_notice_schema(conn)
                 conn.execute("UPDATE RFQ SET FL_ACTIVE = 1 WHERE FL_ACTIVE IS NULL")
+                archive_derivative_rfqs(conn, datetime.now(LOCAL_TZ))
                 rows = conn.execute(
                     """
                     SELECT RFQ_ID, STR_RESPONSE, CLASS
@@ -420,6 +443,8 @@ def ensure_rfq_schema():
                             "UPDATE RFQ SET STR_RESPONSE = ? WHERE RFQ_ID = ?",
                             (json.dumps(normalized_payload), rfq_id),
                         )
+                if "RFQ_COUNTERPARTY" in tables:
+                    migrate_rfq_recipients(conn)
 
                 conn.execute(
                     """
@@ -614,71 +639,108 @@ def load_security_maturity(security_name):
         return None
 
 
-def build_rfq_columns(counterparties, *, best_only=False, mkt_color_only=False):
-    columns = list(RFQ_BASE_COLUMNS)
-    if best_only:
-        columns.append({
-            "headerName": "Best", "field": "best_quote", "cellClass": "rfq-quote-cell",
-            "minWidth": 110, "editable": False, "wrapText": True, "autoHeight": True,
+def build_rfq_columns(counterparties, *, best_only=False, mkt_color_only=False, show_active=True, corporate=False):
+    excluded_field = "trader" if corporate else "security_index"
+    information = [dict(column, headerClass="dp-info-header") for column in RFQ_BASE_COLUMNS
+                   if column["field"] != excluded_field]
+    if corporate:
+        widths = {"quantity": 70, "client_limit": 64}
+        for column in information:
+            if width := widths.get(column["field"]):
+                column.update(width=width, minWidth=width, flex=0)
+    information.append({
+        "headerName": "Actions",
+        "field": "actions",
+        "headerClass": "dp-info-header",
+        "maxWidth": 90,
+        "sortable": False,
+        "cellRenderer": "RfqActionsCell",
+        "cellRendererParams": {"mktColorOnly": mkt_color_only},
+        "cellClass": "rfq-actions-cell",
+    })
+    groups = [{
+        "headerName": "RFQ Information",
+        "groupId": "fixed_income_rfq_information",
+        "headerClass": "dp-info-group",
+        "marryChildren": True,
+        "children": information,
+    }]
+
+    makers = [("Best", "best_quote")] if best_only else [
+        (name, _counterparty_slug(name)) for name in counterparties
+    ]
+    quotations = []
+    for index, (name, field) in enumerate(makers):
+        first = " dp-mm-first" if index == 0 else ""
+        quotations.append({
+            "headerName": name,
+            "headerTooltip": name,
+            "headerClass": f"dp-mm-header dp-mm-{index % 2}{first}",
+            "field": field,
+            "cellClass": f"rfq-quote-cell dp-mm-cell{first}",
+            "minWidth": 120,
+            "editable": show_active and not best_only and not corporate,
+            "wrapText": True,
+            "autoHeight": True,
             "cellRenderer": "RfqQuoteCell",
+            "cellRendererParams": {
+                "openQuoteEditor": corporate and show_active and not best_only,
+                "showYieldPercent": corporate,
+            },
             "cellClassRules": {"rfq-quote-highlight": "rfqQuoteHighlight(params)"},
         })
-    for name in ([] if best_only else counterparties):
-        columns.append(
-            {
-                "headerName": name,
-                "field": _counterparty_slug(name),
-                "cellClass": "rfq-quote-cell",
-                "minWidth": 110,
-                "editable": True,
-                "wrapText": True,
-                "autoHeight": True,
-                "cellRenderer": "RfqQuoteCell",
-                "cellClassRules": {
-                    "rfq-quote-highlight": "rfqQuoteHighlight(params)"
-                },
-            }
-        )
-    columns.append(
-        {
-            "headerName": "Actions",
-            "field": "actions",
-            "maxWidth": 90,
-            "cellRenderer": "RfqActionsCell",
-            "cellRendererParams": {"mktColorOnly": mkt_color_only},
-            "cellClass": "rfq-actions-cell",
-        }
-    )
-    return columns
+    if quotations:
+        groups.append({
+            "headerName": "Market Maker Quotations",
+            "groupId": "fixed_income_market_maker_quotations",
+            "headerClass": "dp-mm-group",
+            "marryChildren": True,
+            "children": quotations,
+        })
+    return groups
 
 
-def best_rfq_quote(quotes, direction):
-    """Match the grid's existing best-yield rule and numeric-prefix parser."""
-    direction = str(direction or "").strip().lower()
-    if direction not in ("buy", "sell"):
-        return "--"
-    parsed = []
-    for quote in quotes:
-        text = str(quote or "").split("|", 1)[0].replace(",", "").strip()
-        match = re.match(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", text)
-        if match:
-            number = float(match.group())
-            if math.isfinite(number):
-                parsed.append((number, quote))
-    if not parsed:
-        return "--"
-    select = max if direction == "buy" else min
-    return select(parsed, key=lambda item: item[0])[1]
+def _latest_broker_responses(entries):
+    latest = {}
+    for entry in entries:
+        maker = entry["broker name"]
+        current = latest.get(maker)
+        timestamp = local_stamp(entry.get("timestamp"))
+        previous = local_stamp(current.get("timestamp")) if current else None
+        if current is None or (timestamp and (previous is None or timestamp > previous)):
+            latest[maker] = entry
+    return latest
+
+
+def _format_corporate_quote_size(size, *, compact=False):
+    unit = (size or {}).get("unit")
+    if unit == "quantity" and (amount := _parse_quantity(size.get("value"))) is not None:
+        return f"{amount:,} bonds"
+    if unit == "financial" and (amount := _parse_number(size.get("value"))) is not None:
+        if compact:
+            whole = round(amount)
+            if whole >= 1_000_000 and whole % 1_000_000 == 0:
+                return f"BRL {whole // 1_000_000:,}m"
+            if whole >= 1_000 and (whole >= 10_000 or whole % 1_000 == 0):
+                return f"BRL {whole / 1_000:,.0f}k"
+            return f"BRL {whole:,}"
+        return f"BRL {amount:,.2f}"
+    return None
 
 
 def load_rfq_rows(asset_class, counterparties, show_active=True, *, best_only=False):
     broker_map = {name: _counterparty_slug(name) for name in counterparties}
     active_flag = 1 if show_active else 0
+    corporate = asset_class == RFQ_CLASSES["corporate"]
+    security_index = """(
+        SELECT NULLIF(TRIM(sc.NM_INDEX), '') FROM FIXED_INCOME_SECURITY_CLASSIFICATION AS sc
+        WHERE sc.NM_SECURITY = rfq.SEC_NAME LIMIT 1
+    )""" if corporate else "NULL"
     try:
         with closing(sqlite3.connect(DATABASE_PATH)) as conn, conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
-                """
+                f"""
                 SELECT
                     RFQ_ID,
                     DT_INPUT,
@@ -688,12 +750,13 @@ def load_rfq_rows(asset_class, counterparties, show_active=True, *, best_only=Fa
                     DIRECTION,
                     TYPE,
                     SEC_NAME,
+                    {security_index} AS security_index,
                     DT_MATURITY,
                     QTY,
                     VOLUME,
                     "LIMIT" AS limit_value,
                     STR_RESPONSE
-                FROM RFQ
+                FROM RFQ AS rfq
                 WHERE CLASS = ? AND FL_ACTIVE = ?
                 ORDER BY DT_INPUT DESC, RFQ_ID DESC
                 """,
@@ -706,37 +769,24 @@ def load_rfq_rows(asset_class, counterparties, show_active=True, *, best_only=Fa
     for row in rows:
         response_data, _ = _normalize_response_entries(_parse_response(row["STR_RESPONSE"]))
         broker_fields = {field: "--" for field in broker_map.values()}
-        latest_timestamp = None
-        latest_by_broker = {}
-        for response in response_data:
-            broker_name = response.get("broker name")
-            broker_response = response.get("broker_response")
-            response_time = _extract_time(response.get("timestamp"))
-            ts = None
-            if broker_response:
-                response_text = (
-                    f"{broker_response}|{response_time}"
-                    if response_time
-                    else broker_response
-                )
-            else:
-                response_text = "--"
-            if response.get("timestamp"):
-                try:
-                    ts = datetime.fromisoformat(response["timestamp"])
-                except ValueError:
-                    ts = None
-                if ts and (latest_timestamp is None or ts > latest_timestamp):
-                    latest_timestamp = ts
-            if broker_name in broker_map:
-                existing = latest_by_broker.get(broker_name)
-                if existing is None or (ts and (existing[0] is None or ts > existing[0])):
-                    latest_by_broker[broker_name] = (ts, response_text)
+        quote_sizes = {}
+        latest_by_broker = _latest_broker_responses(response_data)
+        latest_timestamp = max((stamp for entry in latest_by_broker.values()
+                                if (stamp := local_stamp(entry.get("timestamp")))), default=None)
+        for maker, field in broker_map.items():
+            if entry := latest_by_broker.get(maker):
+                response_time = _extract_time(entry.get("timestamp"))
+                quote = entry["broker_response"]
+                broker_fields[field] = f"{quote}|{response_time}" if response_time else quote
+                if corporate and (size := _format_corporate_quote_size(entry.get("quote_size"), compact=True)):
+                    quote_sizes[field] = size
 
-        for broker_name, (_, response_text) in latest_by_broker.items():
-            broker_fields[broker_map[broker_name]] = response_text
-
-        quote_fields = {"best_quote": best_rfq_quote(broker_fields.values(), row["DIRECTION"])} if best_only else broker_fields
+        quote_fields = broker_fields
+        if best_only:
+            best = best_rfq_quote(broker_fields.values(), row["DIRECTION"])
+            winner = next((field for field, value in broker_fields.items() if value == best), None)
+            quote_fields = {"best_quote": best}
+            quote_sizes = {"best_quote": quote_sizes[winner]} if winner in quote_sizes else {}
 
         if latest_timestamp:
             time_value = latest_timestamp.strftime("%H:%M")
@@ -761,8 +811,17 @@ def load_rfq_rows(asset_class, counterparties, show_active=True, *, best_only=Fa
             **quote_fields,
             "actions": "draft",
         }
+        if corporate:
+            formatted_row["security_index"] = row["security_index"] or "--"
+        if quote_sizes:
+            formatted_row["quote_sizes"] = quote_sizes
         formatted_row["rfq_copy_text"] = _build_rfq_text(formatted_row)
+        if not show_active:
+            day = rfq_local_date(row["DT_INPUT"])
+            formatted_row["rfq_archive_day"] = day.isoformat() if day else None
         formatted.append(formatted_row)
+    if not show_active:
+        formatted.sort(key=lambda row: row["rfq_archive_day"] or "", reverse=True)
     return formatted
 
 
@@ -770,27 +829,28 @@ RFQ_BASE_COLUMNS = [
     {"headerName": "ID", "field": "rfq_id", "hide": True},
     {"headerName": "Time", "field": "time", "maxWidth": 110},
     {"headerName": "Trader", "field": "trader", "minWidth": 100},
-    {"headerName": "Quote Requester", "field": "requester", "minWidth": 120},
+    {"headerName": "Requester", "field": "requester", "minWidth": 120},
     {
         "headerName": "Direction",
         "field": "direction",
         "cellRenderer": "RfqDirectionBadge",
         "cellStyle": {"display": "flex", "alignItems": "center"},
-        "minWidth": 50,
+        "minWidth": 96,
     },
     {"headerName": "Security", "field": "security", "minWidth": 100},
+    {"headerName": "Index", "field": "security_index"},
     {"headerName": "Maturity", "field": "maturity", "maxWidth": 100},
     {
         "headerName": "Quantity",
         "field": "quantity",
-        "minWidth": 90,
-        "cellStyle": {"textAlign": "right"},
+        "minWidth": 100,
+        "type": "numericColumn",
     },
     {
         "headerName": "Volume",
         "field": "volume",
         "minWidth": 90,
-        "cellStyle": {"textAlign": "right"},
+        "type": "numericColumn",
     },
     {
         "headerName": "Quote Format",
@@ -802,7 +862,7 @@ RFQ_BASE_COLUMNS = [
         "headerName": "Limit",
         "field": "client_limit",
         "minWidth": 80,
-        "cellStyle": {"textAlign": "right"},
+        "type": "numericColumn",
         "cellClassRules": {
             "rfq-limit-highlight": "rfqLimitHighlight(params)",
         },
@@ -1127,6 +1187,7 @@ class RFQQuoteValidationError(ValueError):
 
 
 def rfq_ai_panel(asset_class):
+    fixed_income = asset_class in MULTI_TRADE_ASSETS
     examples = {
         "sovereign": "Buy 500k b29; sell 25q f32. Include side and size for each trade.",
         "corporate": "Buy 500k of [security code]; sell 25q of [another code]. Include side and size for each trade.",
@@ -1142,13 +1203,19 @@ def rfq_ai_panel(asset_class):
             html.Div(
                 className="rfq-ai-heading",
                 children=[
-                    html.Label("Fill with AI", htmlFor=f"rfq-ai-text-{asset_class}", className="rfq-ai-title"),
+                    html.Label(
+                        [
+                            html.Span(DashIconify(icon="tabler:sparkles", width=16), **{"aria-hidden": "true"}),
+                            "AI Trade Input",
+                        ] if fixed_income else "Fill with AI",
+                        htmlFor=f"rfq-ai-text-{asset_class}", className="rfq-ai-title",
+                    ),
                     html.Span("Describe your RFQ", id=f"rfq-ai-stage-{asset_class}", className="rfq-ai-badge"),
                 ],
             ),
             html.P(
-                (f"Describe one or more {asset_class} trades in English or Portuguese. Each AI run replaces all trade blocks."
-                 if asset_class in MULTI_TRADE_ASSETS else
+                (f"Describe one or more {asset_class} trades in English or Portuguese. Parsing replaces the trades in this form."
+                 if fixed_income else
                  "Describe one complete RFQ in English or Portuguese. Each AI run replaces the form with a fresh trade."),
                 className="rfq-ai-hint",
             ),
@@ -1163,13 +1230,15 @@ def rfq_ai_panel(asset_class):
                 className="rfq-ai-toolbar",
                 children=[
                     html.Button(
-                        "Apply to form", id=f"rfq-ai-apply-{asset_class}",
+                        "Parse Trades" if fixed_income else "Apply to form",
+                        id=f"rfq-ai-apply-{asset_class}",
                         className="rfq-ai-apply", type="button",
                     ),
                     html.Div(
                         className="rfq-ai-progress", role="status",
                         children=[html.Span(className="rfq-ai-spinner", **{"aria-hidden": "true"}),
-                                  html.Span("Reading your request and filling the form…")],
+                                  html.Span("Parsing trades. Results will appear shortly." if fixed_income else
+                                            "Reading your request and filling the form…")],
                     ),
                     html.Span(
                         f"0 / {RFQ_AI_MAX_CHARS}", id=f"rfq-ai-count-{asset_class}",
@@ -1187,12 +1256,15 @@ def rfq_ai_panel(asset_class):
 
 
 def rfq_form_modal(asset_class, title, children):
+    fixed_income = asset_class in MULTI_TRADE_ASSETS
     return dmc.Modal(
         id=f"rfq-form-{asset_class}", title=title,
         opened=False, keepMounted=True, centered=True,
         size="min(1200px, calc(100vw - 32px))", zIndex=2000,
-        classNames={"content": "rfq-modal-content", "header": "rfq-modal-header",
-                    "title": "rfq-modal-title", "body": "rfq-modal-body"},
+        classNames={
+            "content": "rfq-modal-content rfq-fixed-income-modal" if fixed_income else "rfq-modal-content",
+            "header": "rfq-modal-header", "title": "rfq-modal-title", "body": "rfq-modal-body",
+        },
         children=[
             rfq_ai_panel(asset_class),
             html.Fieldset(
@@ -1201,8 +1273,8 @@ def rfq_form_modal(asset_class, title, children):
                     html.Div(
                         className="rfq-review-hint", role="status",
                         children=[html.Strong("Review trade details"),
-                                  html.Span("Check every block, then select Create RFQs."
-                                            if asset_class in MULTI_TRADE_ASSETS else
+                                  html.Span("Review each trade, then select Create RFQs."
+                                            if fixed_income else
                                             "Check the values, then select Create RFQ.")],
                     ),
                     *children[:-1],
@@ -1260,7 +1332,7 @@ def sovereign_trade_block(trade_id=None, fields=None, assets=None, username="", 
                                 className="rfq-form-field",
                                 children=[
                                     html.Div(
-                                        "Quote Requester",
+                                        "Requester",
                                         className="rfq-form-label",
                                     ),
                                     dcc.Input(
@@ -1280,7 +1352,7 @@ def sovereign_trade_block(trade_id=None, fields=None, assets=None, username="", 
                 className="rfq-fieldset",
                 children=[
                     html.Legend(
-                        "Traded Security",
+                        "Security",
                         className="rfq-fieldset-title",
                     ),
                     html.Div(
@@ -1448,7 +1520,7 @@ def corporate_trade_block(trade_id=None, fields=None, assets=None, username="", 
                                 className="rfq-form-field",
                                 children=[
                                     html.Div(
-                                        "Quote Requester",
+                                        "Requester",
                                         className="rfq-form-label",
                                     ),
                                     dcc.Input(
@@ -1468,7 +1540,7 @@ def corporate_trade_block(trade_id=None, fields=None, assets=None, username="", 
                 className="rfq-fieldset",
                 children=[
                     html.Legend(
-                        "Traded Security",
+                        "Security",
                         className="rfq-fieldset-title",
                     ),
                     html.Div(
@@ -1685,6 +1757,45 @@ def rfq_add_trade_button(asset_class):
     )
 
 
+def corporate_quote_modal():
+    return dmc.Modal(
+        id="rfq-corporate-quote-modal", title="Market maker quote", opened=False,
+        centered=True, size="min(460px, 94vw)", zIndex=2100,
+        classNames={"content": "dp-quote-modal"},
+        children=[
+            dcc.Store(id="rfq-corporate-quote-context"),
+            html.Div(className="dp-quote-form", children=[
+                html.Section(className="dp-quote-panel", children=[
+                    html.H3(id="rfq-corporate-quote-security"),
+                    dmc.SegmentedControl(
+                        id="rfq-corporate-quote-status", size="xs", value="quote",
+                        data=[{"value": "quote", "label": "Quote"}, {"value": "pass", "label": "Pass"}],
+                    ),
+                    html.Div(id="rfq-corporate-quote-fields", className="dp-quote-fields", children=[
+                        dmc.TextInput(id="rfq-corporate-quote-value", label="Quote", size="sm"),
+                        html.Div(className="rfq-corporate-quote-size", children=[
+                            dmc.NumberInput(
+                                id="rfq-corporate-quote-size", label="Volume (optional)", size="sm",
+                                hideControls=True, allowNegative=False, thousandSeparator=",",
+                            ),
+                            dmc.SegmentedControl(
+                                id="rfq-corporate-quote-unit", size="xs", value="quantity",
+                                data=[{"value": "quantity", "label": "Quantity"},
+                                      {"value": "financial", "label": "Financial"}],
+                            ),
+                        ]),
+                        html.Small(id="rfq-corporate-quote-default-size", className="dp-muted"),
+                    ]),
+                ]),
+                html.Div(className="dp-quote-footer", children=[
+                    html.P(id="rfq-corporate-quote-error", role="alert", className="dp-quote-error"),
+                    html.Button("Save Response", id="rfq-corporate-quote-save", type="button", className="rfq-primary-btn"),
+                ]),
+            ]),
+        ],
+    )
+
+
 layout = dbc.Container(
     id="rfq-page",
     fluid=True,
@@ -1695,8 +1806,19 @@ layout = dbc.Container(
         dcc.Store(id="rfq-corporate-options", data=[]),
         dcc.Store(id="rfq-grid-copy-result"),
         dcc.Store(id="rfq-live-snapshot"),
+        dcc.Store(id="rfq-notice-cursor"),
+        dcc.Store(id="rfq-toast-events"),
+        dcc.Store(id="rfq-notice-beep"),
+        dcc.Store(id="rfq-desktop-events"),
+        dcc.Store(id="rfq-desktop-result"),
+        dcc.Store(id="rfq-notice-audio-result"),
+        dcc.Store(id="rfq-notice-click"),
+        dcc.Store(id="rfq-notice-target"),
+        dcc.Store(id="rfq-notice-focused"),
+        dcc.Location(id="rfq-notice-location", refresh=False),
         dcc.Store(id="rfq-metrics-summary"),
         dcc.Interval(id="rfq-live-interval", interval=2000, disabled=True),
+        corporate_quote_modal(),
         html.Header(
             [
                 html.H1("Request for Quote", id="rfq-hero-title", className="rfq-hero-title"),
@@ -1771,10 +1893,12 @@ layout = dbc.Container(
             ],
         ),
         rfq_form_modal(
-            "sovereign", "New Sovereign Bonds RFQs",
+            "sovereign", "New Sovereign Bond RFQs",
             children=[
                 html.Div(id="rfq-sovereign-trades", children=[sovereign_trade_block("initial")]),
                 rfq_add_trade_button("sovereign"),
+                dmc.DateTimePicker(id="rfq-deadline-sovereign", label="Quote deadline (optional · São Paulo)",
+                                   valueFormat="DD MMM YYYY HH:mm", clearable=True, size="sm", w=285),
                 html.Div(
                     className="rfq-form-actions",
                     children=[
@@ -1795,10 +1919,12 @@ layout = dbc.Container(
             ],
         ),
         rfq_form_modal(
-            "corporate", "New Corporate Bonds RFQs",
+            "corporate", "New Corporate Bond RFQs",
             children=[
                 html.Div(id="rfq-corporate-trades", children=[corporate_trade_block("initial")]),
                 rfq_add_trade_button("corporate"),
+                dmc.DateTimePicker(id="rfq-deadline-corporate", label="Quote deadline (optional · São Paulo)",
+                                   valueFormat="DD MMM YYYY HH:mm", clearable=True, size="sm", w=285),
                 html.Div(
                     className="rfq-form-actions",
                     children=[
@@ -2078,6 +2204,16 @@ layout = dbc.Container(
                         html.Div(
                             className="rfq-grid-toolbar-controls",
                             children=[
+                                dmc.Switch(id="rfq-notices-enabled", label="Notifications", size="xs", checked=False,
+                                           persistence=True, persistence_type="local", persisted_props=["checked"]),
+                                html.Div(dmc.Switch(id="rfq-sound-enabled", label="Sound", size="xs", checked=False,
+                                                    persistence=True, persistence_type="local", persisted_props=["checked"]),
+                                         id="rfq-sound-control"),
+                                html.Div([
+                                    dmc.Switch(id="rfq-desktop-enabled", label="Desktop", size="xs", checked=False,
+                                               persistence=True, persistence_type="local", persisted_props=["checked"]),
+                                    html.Small(id="rfq-desktop-status", role="status"),
+                                ], id="rfq-desktop-control"),
                                 html.Button(
                                     "Copy Grid",
                                     id="rfq-copy-grid-btn",
@@ -2090,24 +2226,27 @@ layout = dbc.Container(
                 ),
                 dag.AgGrid(
                     id="rfq-grid",
-                    className="ag-theme-alpine rfq-grid",
+                    className="ag-theme-alpine rfq-grid dp-grid rfq-bond-grid",
                     columnDefs=build_rfq_columns([]),
                     rowData=[],
                     getRowId="params.data.rfq_id",
                     defaultColDef={
                         "sortable": True,
-                        "filter": True,
-                        "resizable": True,
+                        "filter": False,
+                        "resizable": False,
                         "editable": False,
                         "flex": 1,
                         "minWidth": 90,
                     },
                     dashGridOptions={
-                        "suppressHorizontalScroll": True,
+                        "rowHeight": 42,
+                        "headerHeight": 32,
+                        "groupHeaderHeight": 30,
                         "singleClickEdit": True,
                         "stopEditingWhenCellsLoseFocus": True,
                     },
                     dangerously_allow_code=True,
+                    eventListeners={"modelUpdated": ["refreshRfqArchiveDividers(params)"]},
                     style={"height": "672px"},
                 ),
                 dmc.NotificationContainer(
@@ -2116,6 +2255,31 @@ layout = dbc.Container(
                     autoClose=5000,
                     zIndex=3000,
                 ),
+                html.Div(id="rfq-new-notices"),
+                dcc.Store(id="rfq-archive-target"),
+                dmc.Modal(id="rfq-archive-modal", opened=False, centered=True, size="min(480px, 94vw)", zIndex=2500,
+                          title=html.Span([
+                              html.Span(DashIconify(icon="tabler:archive", width=20), className="rfq-archive-icon",
+                                        **{"aria-hidden": "true"}),
+                              html.Span("Archive RFQ"),
+                          ], className="rfq-archive-title"),
+                          overlayProps={"color": "#152439", "backgroundOpacity": 0.28, "blur": 4},
+                          classNames={"content": "rfq-archive-card", "header": "rfq-archive-header",
+                                      "body": "rfq-archive-body"},
+                          closeOnClickOutside=False, children=[
+                              html.Strong(id="rfq-archive-warning", className="rfq-archive-request"),
+                              html.Div([
+                                  DashIconify(icon="tabler:alert-triangle", width=17, className="rfq-archive-caution-icon"),
+                                  html.Span("The request will move to Archive. This action cannot be undone."),
+                              ], className="rfq-archive-caution"),
+                              html.P(id="rfq-archive-error", className="rfq-archive-error", role="alert"),
+                              html.Div([
+                                  html.Button("Cancel", id="rfq-archive-cancel", type="button", className="rfq-secondary-btn",
+                                              **{"data-autofocus": "true"}),
+                                  html.Button("Archive RFQ", id="rfq-archive-confirm", type="button",
+                                              className="rfq-primary-btn rfq-archive-confirm"),
+                              ], className="rfq-archive-actions"),
+                          ]),
                 dmc.Notification(
                     id="rfq-error-notification",
                     action="hide",
@@ -2248,7 +2412,7 @@ def register_rfq_ai_callback(asset_class):
             if draft.ambiguous:
                 alert_type = "ConflictingRFQs"
                 status = html.Span(
-                    ("Conflicting details were found within a trade. The form was reset. Clarify each trade and apply again."
+                    ("Conflicting details were found within a trade. The form was reset. Clarify each trade and parse again."
                      if asset_class in MULTI_TRADE_ASSETS else
                      "Several RFQs or conflicting details were found. The form was reset. Describe one complete trade and apply again."),
                     className="rfq-ai-needs-details",
@@ -2269,13 +2433,13 @@ def register_rfq_ai_callback(asset_class):
                         html.Li(f"Trade {item['trade']}: " + ", ".join(FIELD_LABELS[name] for name in item["fields"]))
                         for item in draft.missing_fields
                     ] if asset_class in MULTI_TRADE_ASSETS else [html.Li(FIELD_LABELS[name]) for name in draft.missing_fields]),
-                    html.Span("Complete the highlighted trades manually, or include the missing details and apply again. Each run starts fresh."
+                    html.Span("Complete the highlighted trades manually, or include the missing details and parse again. Each run starts fresh."
                               if asset_class in MULTI_TRADE_ASSETS else
                               "Include them in a complete RFQ description and apply again. Each run starts fresh."),
                 ], className="rfq-ai-needs-details")
             else:
                 status = html.Span(
-                    (f"{len(fields)} trade(s) applied. Review every block below, then select Create RFQs."
+                    (f"{len(fields)} trade(s) parsed. Review each trade, then select Create RFQs."
                      if asset_class in MULTI_TRADE_ASSETS else
                      "Fields applied. Review the trade details below, then select Create RFQ."), className="rfq-ai-success",
                 )
@@ -2529,11 +2693,8 @@ def load_rfq_grid_view(active_tab, show_active, current_user=None, saved_records
     columns = build_rfq_columns(
         counterparties, best_only=best_only,
         mkt_color_only=has_gwm_access(profile.get("role")),
+        show_active=bool(show_active), corporate=active_tab == "corporate",
     )
-    if not show_active:
-        for col in columns:
-            if col.get("field", "").startswith("cp_"):
-                col["editable"] = False
     return rows, columns
 
 
@@ -2562,7 +2723,8 @@ def load_rfq_metrics(tab, now):
                 value = entry.get("broker_response")
                 if broker and str(broker).strip() and value is not None and str(value).strip() not in ("", "--"):
                     quotes[index] = {"value": value, "received_at": entry.get("timestamp")}
-        records.append({"closed": not active, "created_at": created, "quotes": quotes})
+        closed = not active or (tab == "derivatives" and rfq_local_date(created) != now.date())
+        records.append({"closed": closed, "created_at": created, "quotes": quotes})
     return overview_metrics(records, now)
 
 
@@ -2659,6 +2821,135 @@ clientside_callback(
 )
 
 
+@callback(Output("rfq-notice-cursor", "data"), Output("rfq-toast-events", "data"),
+          Output("rfq-notice-beep", "data"), Output("rfq-desktop-events", "data"), Input("rfq-live-interval", "n_intervals"),
+          Input("rfq-notices-enabled", "checked"), Input("rfq-sound-enabled", "checked"),
+          Input("rfq-desktop-enabled", "checked"),
+          Input("current-user", "data"), State("rfq-notice-cursor", "data"), prevent_initial_call=True)
+def poll_new_rfqs(_tick, notices, sound, desktop, user, cursor):
+    profile = current_profile(user, DATABASE_PATH) if notices or sound or desktop else None
+    if not profile:
+        if cursor is None:
+            raise PreventUpdate
+        return None, [], no_update, no_update
+    identity = profile.get("key_id") or profile["user"]
+    now = datetime.now(LOCAL_TZ)
+    cutoff = (now.date() - timedelta(days=1)).isoformat()
+    try:
+        with closing(sqlite3.connect(DATABASE_PATH, timeout=10)) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            due = conn.execute("""
+                SELECT RFQ_ID FROM RFQ
+                WHERE RFQ_DEADLINE IS NOT NULL AND julianday(RFQ_DEADLINE) <= julianday(?)
+                  AND julianday(RFQ_DEADLINE) >= julianday(?)
+                  AND NOT EXISTS (SELECT 1 FROM RFQ_NOTIFICATION_EVENT AS n WHERE n.RFQ_ID=RFQ.RFQ_ID AND n.EVENT='best')
+            """, (now.isoformat(), cutoff)).fetchall()
+            for row in due:
+                capture_quote_notices(conn, row["RFQ_ID"], now)
+            milestones = conn.execute("""
+                SELECT n.EVENT, n.PAYLOAD, r.* FROM RFQ_NOTIFICATION_EVENT AS n JOIN RFQ AS r ON r.RFQ_ID=n.RFQ_ID
+                WHERE julianday(n.CREATED) >= julianday(?)
+                ORDER BY julianday(n.CREATED), n.RFQ_ID,
+                         CASE n.EVENT WHEN 'new' THEN 0 WHEN 'first' THEN 1 ELSE 2 END
+            """, (cutoff,)).fetchall()
+            executions = conn.execute("""
+                SELECT RFQ.*, TRADES_OPC.EVENTS_JSON FROM TRADES_OPC JOIN RFQ USING (RFQ_ID)
+            """).fetchall()
+    except sqlite3.Error:
+        logger.exception("Could not check for new RFQ alerts")
+        raise PreventUpdate
+    # Keys identify saved milestones independently of grid ordering or RFQ ID reservation.
+    events = [new_notice(row) if row["EVENT"] == "new" else {**json.loads(row["PAYLOAD"]), "button": "Open RFQ"}
+              for row in milestones]
+    since = datetime.combine(date.fromisoformat(cutoff), datetime.min.time(), tzinfo=LOCAL_TZ)
+    for row in executions:
+        events.extend(execution_notices(row, json.loads(row["EVENTS_JSON"]), since))
+    keys = sorted({event["key"] for event in events})
+    next_cursor = {"user": identity, "ids": keys}
+    if not cursor or cursor["user"] != identity:
+        return next_cursor, no_update, no_update, no_update
+    if next_cursor == cursor:
+        raise PreventUpdate
+    seen = set(cursor["ids"])
+    fresh = [event for event in events if event["key"] not in seen]
+    icons = {"new": "inbox-plus", "first": "message-circle", "best": "circle-check",
+             "accounts": "user-plus", "cross": "arrows-exchange"}
+    cards = [
+        dmc.Notification(
+            id=f"rfq-new-notice-{event['key']}", action="show", autoClose=16000,
+            title=html.Div([html.Small("Kratos", className="rfq-notice-brand"),
+                            html.Div(event["title"].removeprefix("Action Required · "))]), className="rfq-new-toast",
+            icon=html.Div([
+                html.Span(DashIconify(icon=f"tabler:{icons[event['kind']]}", width=17), className="rfq-notice-event-icon"),
+                html.Span(f"#{event['label']}", className="rfq-notice-id", title=f"RFQ {event['label']}"),
+            ], className="rfq-notice-identity"),
+            classNames={"icon": "rfq-notice-icon-slot"},
+            color="orange" if event["title"].startswith("Action Required") else "blue",
+            message=html.Div([
+                html.Span("Action Required", className="rfq-notice-action") if event["title"].startswith("Action Required") else None,
+                html.Div([
+                    html.Div(line.removeprefix(f"RFQ #{event['label']} · "),
+                             className="rfq-notice-best" if line.startswith("BEST · ") else "")
+                    for line in event["body"].splitlines() if line != f"RFQ #{event['label']}"
+                ], className="rfq-notice-body"),
+                html.A(event["button"], href="#rfq-grid", className="rfq-notice-link", **{
+                    "data-rfq-id": str(event["id"]), "data-rfq-kind": event["kind"],
+                    "data-rfq-broker": event["broker"] or "", "data-rfq-key": event["key"],
+                }),
+            ]),
+        ).to_plotly_json()
+        for event in fresh
+    ] if notices and fresh else no_update
+    return next_cursor, cards, [event["key"] for event in fresh] if sound and fresh else no_update, fresh if desktop and fresh else no_update
+
+
+@callback(Output("rfq-tabs", "value"), Output("rfq-active-switch", "checked", allow_duplicate=True),
+          Output("rfq-activity-btn", "aria-pressed", allow_duplicate=True), Output("dp-search", "value"),
+          Output("rfq-notice-target", "data"), Input("rfq-notice-click", "data"),
+          Input("rfq-notice-location", "search"), Input("current-user", "data"), prevent_initial_call="initial_duplicate")
+def navigate_to_new_rfq(click, search, user):
+    if ctx.triggered_id != "rfq-notice-click":
+        from urllib.parse import parse_qs
+
+        params = parse_qs((search or "").lstrip("?"))
+        identifier = params.get("notice", [""])[0]
+        if not identifier.isdecimal():
+            raise PreventUpdate
+        click = {"id": int(identifier), "kind": params.get("kind", ["new"])[0],
+                 "broker": params.get("broker", [""])[0], "key": params.get("notice_key", [""])[0],
+                 "at": datetime.now(LOCAL_TZ).isoformat()}
+    identifier = (click or {}).get("id")
+    if type(identifier) is not int or not current_profile(user, DATABASE_PATH):
+        raise PreventUpdate
+    with closing(sqlite3.connect(DATABASE_PATH)) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM RFQ WHERE RFQ_ID=?", (identifier,)).fetchone()
+        tabs = {asset_class: tab for tab, asset_class in RFQ_CLASSES.items()}
+        if not row or row["CLASS"] not in tabs or (row["CLASS"] == "Derivatives" and row["TYPE"] != "Mkt Color"):
+            raise PreventUpdate
+        tab = tabs[row["CLASS"]]
+        active = bool(row["FL_ACTIVE"]) and (tab != "derivatives" or rfq_local_date(row["DT_INPUT"]) == datetime.now(LOCAL_TZ).date())
+    return tab, active, not active, "", {**click, "tab": tab, "active": active}
+
+
+clientside_callback(ClientsideFunction("rfq", "playNewRfqSound"), Output("rfq-notice-audio-result", "data"),
+                    Input("rfq-notice-beep", "data"), State("rfq-sound-enabled", "checked"),
+                    prevent_initial_call=True)
+clientside_callback(ClientsideFunction("rfq", "showDesktopRfqNotices"), Output("rfq-desktop-result", "data"),
+                    Input("rfq-desktop-events", "data"), State("rfq-desktop-enabled", "checked"),
+                    prevent_initial_call=True)
+clientside_callback(ClientsideFunction("rfq", "showRfqToasts"), Output("rfq-new-notices", "children"),
+                    Input("rfq-toast-events", "data"), State("rfq-notices-enabled", "checked"),
+                    prevent_initial_call=True)
+clientside_callback("function () { return [null, null]; }",
+                    Output("rfq-deadline-sovereign", "value"), Output("rfq-deadline-corporate", "value"),
+                    Input("rfq-create-btn", "n_clicks"), prevent_initial_call=True)
+clientside_callback(ClientsideFunction("rfq", "focusNewRfq"), Output("rfq-notice-focused", "data"),
+                    Input("rfq-notice-target", "data"), Input("rfq-grid", "rowData"),
+                    State("rfq-tabs", "value"), State("rfq-active-switch", "checked"),
+                    State("rfq-notice-focused", "data"), prevent_initial_call=True)
+
+
 def rfq_batch_errors(asset_class, errors):
     notifications = []
     for message in errors:
@@ -2670,15 +2961,19 @@ def rfq_batch_errors(asset_class, errors):
     return no_update, notifications
 
 
-def submit_sovereign_batch(field_ids, field_values, assets, current_user, refresh_value):
-    return submit_fixed_income_batch("sovereign", field_ids, field_values, assets, current_user, refresh_value)
+def submit_sovereign_batch(field_ids, field_values, assets, current_user, refresh_value, deadline=None):
+    return submit_fixed_income_batch("sovereign", field_ids, field_values, assets, current_user, refresh_value, deadline)
 
 
-def submit_fixed_income_batch(asset_class, field_ids, field_values, assets, current_user, refresh_value):
+def submit_fixed_income_batch(asset_class, field_ids, field_values, assets, current_user, refresh_value, deadline=None):
     """Validate every live block before inserting the entire batch atomically."""
     username = (current_profile(current_user, DATABASE_PATH) or {}).get("user") or ""
     if not username:
         return rfq_batch_errors(asset_class, ["Sign in before creating RFQs."])
+    try:
+        deadline = deadline_value(deadline)
+    except ValueError as error:
+        return rfq_batch_errors(asset_class, [str(error)])
     trades = collect_rfq_trades(field_ids, field_values)
     if not trades:
         return rfq_batch_errors(asset_class, ["Add at least one trade before creating RFQs."])
@@ -2736,7 +3031,7 @@ def submit_fixed_income_batch(asset_class, field_ids, field_values, assets, curr
             dt_input, username, username, "Sovereign Bond" if asset_class == "sovereign" else "Corporate Bond", fields.get("direction"),
             FIXED_INCOME_QUOTE_TYPE, security_name, maturity,
             _parse_quantity(fields.get("quantity")), _parse_number(fields.get("volume")),
-            _parse_number(fields.get("yield_limit")), None, 1,
+            _parse_number(fields.get("yield_limit")), None, 1, deadline,
         ))
     if errors:
         return rfq_batch_errors(asset_class, errors)
@@ -2744,8 +3039,8 @@ def submit_fixed_income_batch(asset_class, field_ids, field_values, assets, curr
         with closing(sqlite3.connect(DATABASE_PATH)) as conn, conn:
             conn.executemany('''INSERT INTO RFQ (
                 DT_INPUT, USR_INPUT, REQUESTER, CLASS, DIRECTION, TYPE, SEC_NAME,
-                DT_MATURITY, QTY, VOLUME, "LIMIT", STR_RESPONSE, FL_ACTIVE
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''', records)
+                DT_MATURITY, QTY, VOLUME, "LIMIT", STR_RESPONSE, FL_ACTIVE, RFQ_DEADLINE
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''', records)
     except sqlite3.Error:
         return rfq_batch_errors(asset_class, ["Unable to create RFQs. No trades were saved. Try again."])
     return (refresh_value or 0) + 1, no_update
@@ -2777,6 +3072,7 @@ def submit_fixed_income_batch(asset_class, field_ids, field_values, assets, curr
     State("rfq-barrier-derivatives", "value"),
     State("rfq-barrier-solve-derivatives", "value"),
     State("rfq-barrier-type-derivatives", "value"),
+    State("rfq-deadline-sovereign", "value"), State("rfq-deadline-corporate", "value"),
     State("current-user", "data"),
     State("rfq-refresh", "data"),
     prevent_initial_call=True,
@@ -2805,6 +3101,8 @@ def submit_rfq(
     barrier_derivatives,
     barrier_solve_derivatives,
     barrier_type_derivatives,
+    sovereign_deadline,
+    corporate_deadline,
     current_user,
     refresh_value,
 ):
@@ -2813,10 +3111,10 @@ def submit_rfq(
 
     if ctx.triggered_id == "rfq-submit-sovereign":
         return submit_sovereign_batch(sovereign_field_ids, sovereign_field_values, sovereign_assets,
-                                      current_user, refresh_value)
+                                      current_user, refresh_value, sovereign_deadline)
     elif ctx.triggered_id == "rfq-submit-corporate":
         return submit_fixed_income_batch("corporate", corporate_field_ids, corporate_field_values, corporate_options,
-                                         current_user, refresh_value)
+                                         current_user, refresh_value, corporate_deadline)
     elif ctx.triggered_id == "rfq-submit-derivatives":
         asset_class = "Derivatives"
         direction = direction_derivatives
@@ -2970,6 +3268,145 @@ def submit_rfq(
     return (refresh_value or 0) + 1, no_update
 
 
+def _corporate_quote_row(conn, rfq_id, maker):
+    return conn.execute("""
+        SELECT SEC_NAME, DIRECTION, QTY, VOLUME, STR_RESPONSE
+        FROM RFQ
+        WHERE RFQ_ID = ? AND CLASS = ? AND FL_ACTIVE = 1 AND EXISTS (
+            SELECT 1 FROM RFQ_COUNTERPARTY
+            WHERE TP_TRADE = RFQ.CLASS AND NM_COUNTERPARTY = ? AND FL_ACTIVE = 1
+        )
+    """, (rfq_id, RFQ_CLASSES["corporate"], maker)).fetchone()
+
+
+def _corporate_trade_size(row):
+    if (amount := _parse_number(row["VOLUME"])) is not None and amount > 0:
+        return {"unit": "financial", "value": amount, "full_trade": True}
+    if (amount := _parse_quantity(row["QTY"])) is not None and amount > 0:
+        return {"unit": "quantity", "value": amount, "full_trade": True}
+    return None
+
+
+def _corporate_quote_revision(quote):
+    return hashlib.sha256(json.dumps(quote, sort_keys=True).encode()).hexdigest() if quote else None
+
+
+@callback(
+    Output("rfq-corporate-quote-modal", "opened"), Output("rfq-corporate-quote-modal", "title"),
+    Output("rfq-corporate-quote-context", "data"), Output("rfq-corporate-quote-security", "children"),
+    Output("rfq-corporate-quote-status", "value"), Output("rfq-corporate-quote-value", "value"),
+    Output("rfq-corporate-quote-size", "value"), Output("rfq-corporate-quote-unit", "value"),
+    Output("rfq-corporate-quote-default-size", "children"), Output("rfq-corporate-quote-error", "children"),
+    Input("rfq-grid", "cellRendererData"), State("rfq-tabs", "value"),
+    State("rfq-active-switch", "checked"), State("current-user", "data"), prevent_initial_call=True,
+)
+def open_corporate_quote(event, tab, show_active, user):
+    request = (event or {}).get("value") or {}
+    if tab != "corporate" or not show_active or request.get("action") != "corporate-quote":
+        raise PreventUpdate
+    profile = current_profile(user, DATABASE_PATH)
+    if not profile or has_gwm_access(profile.get("role")):
+        raise PreventUpdate
+    rfq_id, maker = request.get("rfq_id"), request.get("maker")
+    if type(rfq_id) is not int or not isinstance(maker, str) or not maker:
+        raise PreventUpdate
+
+    with closing(sqlite3.connect(DATABASE_PATH)) as conn:
+        conn.row_factory = sqlite3.Row
+        row = _corporate_quote_row(conn, rfq_id, maker)
+    if not row:
+        raise PreventUpdate
+    entries, _ = _normalize_response_entries(_parse_response(row["STR_RESPONSE"]))
+    previous = _latest_broker_responses(entries).get(maker)
+    value = previous["broker_response"] if previous else ""
+    passed = value.casefold() == "pass"
+    full_size = _corporate_trade_size(row)
+    size = (previous or {}).get("quote_size") or full_size or {}
+    full_label = _format_corporate_quote_size(full_size)
+    hint = (f"Leave blank to quote the full trade ({full_label})." if full_label else
+            "Leave blank to save without a volume.")
+    context = {"rfq_id": rfq_id, "maker": maker, "revision": _corporate_quote_revision(previous)}
+    title = "Edit Quote" if previous else "New Quote"
+    security = " · ".join(part for part in (row["SEC_NAME"], row["DIRECTION"]) if part)
+    return (True, f"{title} · {maker} · RFQ {rfq_id}", context, security,
+            "pass" if passed else "quote", "" if passed else value,
+            "" if size.get("full_trade") else size.get("value", ""), size.get("unit", "quantity"), hint, "")
+
+
+@callback(Output("rfq-corporate-quote-fields", "style"), Input("rfq-corporate-quote-status", "value"))
+def show_corporate_quote_fields(status):
+    return {"display": "none"} if status == "pass" else {}
+
+
+@callback(
+    Output("rfq-corporate-quote-modal", "opened", allow_duplicate=True),
+    Output("rfq-refresh", "data", allow_duplicate=True),
+    Output("rfq-corporate-quote-error", "children", allow_duplicate=True),
+    Input("rfq-corporate-quote-save", "n_clicks"), State("rfq-corporate-quote-context", "data"),
+    State("rfq-corporate-quote-status", "value"), State("rfq-corporate-quote-value", "value"),
+    State("rfq-corporate-quote-size", "value"), State("rfq-corporate-quote-unit", "value"),
+    State("rfq-tabs", "value"), State("rfq-active-switch", "checked"), State("current-user", "data"),
+    State("rfq-refresh", "data"), prevent_initial_call=True,
+    running=[(Output("rfq-corporate-quote-save", "disabled"), True, False),
+             (Output("rfq-corporate-quote-modal", "closeOnEscape"), False, True),
+             (Output("rfq-corporate-quote-modal", "closeOnClickOutside"), False, True),
+             (Output("rfq-corporate-quote-modal", "withCloseButton"), False, True)],
+)
+def save_corporate_quote(clicks, context, status, value, amount, unit, tab, show_active, user, refresh):
+    if not clicks or tab != "corporate" or not show_active or not context:
+        raise PreventUpdate
+    profile = current_profile(user, DATABASE_PATH)
+    if not profile or has_gwm_access(profile.get("role")):
+        return no_update, no_update, "Your profile cannot edit Corporate Bond quotes."
+    rfq_id, maker = context.get("rfq_id"), context.get("maker")
+    if type(rfq_id) is not int or not isinstance(maker, str) or not maker:
+        raise PreventUpdate
+
+    quote = value.strip() if isinstance(value, str) else ""
+    size = None
+    if status == "pass":
+        quote = "Pass"
+    elif status == "quote":
+        if not valid_fixed_quote(quote) or any(separator in quote for separator in "|\r\n"):
+            return no_update, no_update, "Enter a valid quote, such as 6.40% or IPCA + 7.12%."
+        if amount not in (None, ""):
+            if unit == "quantity" and (parsed := _parse_quantity(amount)) is not None and parsed > 0:
+                size = {"unit": unit, "value": parsed}
+            elif unit == "financial" and (parsed := _parse_number(amount)) is not None and parsed > 0:
+                size = {"unit": unit, "value": parsed}
+            else:
+                return no_update, no_update, "Enter a positive whole quantity or a positive financial amount."
+    else:
+        return no_update, no_update, "Select Quote or Pass."
+
+    try:
+        with closing(sqlite3.connect(DATABASE_PATH, timeout=30)) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            row = _corporate_quote_row(conn, rfq_id, maker)
+            if not row:
+                return no_update, no_update, "This RFQ or market maker is no longer available for editing."
+            entries, _ = _normalize_response_entries(_parse_response(row["STR_RESPONSE"]))
+            previous = _latest_broker_responses(entries).get(maker)
+            if context.get("revision") != _corporate_quote_revision(previous):
+                return no_update, no_update, "This response changed. Close and reopen the quote to see the latest value."
+
+            now = datetime.now(LOCAL_TZ)
+            entry = {"broker name": maker, "broker_response": quote, "timestamp": now.isoformat(timespec="minutes")}
+            if status == "quote" and (quoted_size := size or _corporate_trade_size(row)):
+                entry["quote_size"] = quoted_size
+            if previous is None:
+                entries.append(entry)
+            else:
+                entries[entries.index(previous)] = entry
+            conn.execute("UPDATE RFQ SET STR_RESPONSE = ? WHERE RFQ_ID = ?", (json.dumps(entries), rfq_id))
+            capture_quote_notices(conn, rfq_id, now, previous_payload=row["STR_RESPONSE"], quote_saved=True, maker=maker)
+    except sqlite3.Error:
+        logger.exception("Could not save Corporate Bond response for RFQ %s", rfq_id)
+        return no_update, no_update, "Unable to save the response. Try again."
+    return False, (refresh or 0) + 1, ""
+
+
 @callback(
     Output("rfq-refresh", "data", allow_duplicate=True),
     Output("rfq-error-notification", "message"),
@@ -3012,14 +3449,14 @@ def append_broker_response(event, show_active, refresh_value, current_user=None)
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                'SELECT STR_RESPONSE, CLASS FROM RFQ WHERE RFQ_ID = ?',
+                'SELECT STR_RESPONSE, CLASS FROM RFQ WHERE RFQ_ID = ? AND FL_ACTIVE = 1',
                 (rfq_id,),
             ).fetchone()
-            if row and row["CLASS"] in ("Sovereign Bond", "Corporate Bond") and has_gwm_access(profile.get("role")):
+            if not row or row["CLASS"] in ("Derivatives", "Corporate Bond"):
                 raise PreventUpdate
-            existing, responses_changed = _normalize_response_entries(
-                _parse_response(row["STR_RESPONSE"] if row else None)
-            )
+            if row["CLASS"] == "Sovereign Bond" and has_gwm_access(profile.get("role")):
+                raise PreventUpdate
+            existing, responses_changed = _normalize_response_entries(_parse_response(row["STR_RESPONSE"]))
             target_idx = None
             for idx in range(len(existing) - 1, -1, -1):
                 if existing[idx].get("broker name") == broker_name:
@@ -3079,6 +3516,8 @@ def append_broker_response(event, show_active, refresh_value, current_user=None)
                 'UPDATE RFQ SET STR_RESPONSE = ? WHERE RFQ_ID = ?',
                 (json.dumps(existing), rfq_id),
             )
+            capture_quote_notices(conn, rfq_id, datetime.now(LOCAL_TZ),
+                                  previous_payload=row["STR_RESPONSE"], quote_saved=True, maker=broker_name)
             conn.commit()
     except RFQQuoteValidationError as exc:
         message = str(exc)
@@ -3115,6 +3554,7 @@ def handle_rfq_action(event, show_active, current_user, refresh_value):
             updated = conn.execute(
                 """UPDATE RFQ SET FL_ACTIVE = 0, USR_CLOSED = ?, DT_CLOSED = ?
                    WHERE RFQ_ID = ? AND FL_ACTIVE = 1
+                     AND COALESCE(CLASS, '') <> 'Derivatives'
                      AND (? = 0 OR lower(trim(COALESCE(TYPE, ''))) = lower(?))""",
                 (profile["user"], dt_closed, rfq_id, mkt_color_only, FIXED_INCOME_QUOTE_TYPE),
             )
@@ -3123,6 +3563,58 @@ def handle_rfq_action(event, show_active, current_user, refresh_value):
     except sqlite3.Error:
         raise PreventUpdate
     return (refresh_value or 0) + 1
+
+
+@callback(Output("rfq-archive-modal", "opened"), Output("rfq-archive-target", "data"),
+          Output("rfq-archive-warning", "children"), Output("rfq-archive-error", "children"),
+          Output("rfq-refresh", "data", allow_duplicate=True),
+          Input("rfq-grid", "cellRendererData"), Input("rfq-archive-cancel", "n_clicks"),
+          Input("rfq-archive-confirm", "n_clicks"), State("rfq-archive-modal", "opened"),
+          State("rfq-archive-target", "data"), State("current-user", "data"), State("rfq-refresh", "data"),
+          prevent_initial_call=True)
+def confirm_rfq_archive(event, _cancel, _confirm, opened, target, user, refresh):
+    trigger = ctx.triggered_id
+    if trigger == "rfq-archive-cancel":
+        return False, None, "", "", no_update
+    profile = current_profile(user, DATABASE_PATH)
+    if not quote_edit_role(profile):
+        raise PreventUpdate
+    opening = trigger == "rfq-grid"
+    if opening:
+        request = (event or {}).get("value") or {}
+        if request.get("action") != "archive":
+            raise PreventUpdate
+        identifier = request.get("rfq_id")
+    else:
+        if trigger != "rfq-archive-confirm" or not opened:
+            raise PreventUpdate
+        identifier = target
+    if type(identifier) is not int:
+        raise PreventUpdate
+    try:
+        with closing(sqlite3.connect(DATABASE_PATH)) as conn, conn:
+            if opening:
+                row = conn.execute("""
+                    SELECT RFQ_ROOT_ID, RFQ_VERSION, SEC_NAME FROM RFQ
+                    WHERE RFQ_ID=? AND CLASS='Derivatives' AND TYPE='Mkt Color' AND FL_ACTIVE=1
+                """, (identifier,)).fetchone()
+                if not row:
+                    raise PreventUpdate
+                label = derivative_rfq_label(identifier, row[0], row[1])
+                name = f" · {row[2]}" if row[2] else ""
+                return True, identifier, f"RFQ {label}{name}", "", no_update
+            saved = conn.execute("""
+                UPDATE RFQ SET FL_ACTIVE=0, USR_CLOSED=?, DT_CLOSED=?
+                WHERE RFQ_ID=? AND CLASS='Derivatives' AND TYPE='Mkt Color' AND FL_ACTIVE=1
+            """, (profile["user"], datetime.now(LOCAL_TZ).isoformat(timespec="minutes"), identifier))
+            if not saved.rowcount:
+                return True, target, no_update, "This RFQ is no longer active.", no_update
+    except sqlite3.Error:
+        logger.exception("Could not archive derivatives RFQ")
+        if opening:
+            raise PreventUpdate
+        return True, target, no_update, "Could not archive the RFQ. Try again.", no_update
+    return False, None, "", "", (refresh or 0) + 1
 
 
 clientside_callback(

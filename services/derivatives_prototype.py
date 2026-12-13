@@ -3,8 +3,10 @@ from collections import Counter
 from contextlib import closing
 from copy import deepcopy
 from datetime import date, datetime
+from hashlib import sha256
 import json
 import logging
+import re
 import sqlite3
 from sys import float_info
 from threading import Lock
@@ -20,17 +22,20 @@ from services.openai_client import AIError, AIConfigurationError, OpenAIService
 from services.prompts import PromptStore
 from services.rfq_prompt_keys import CLASSIFICATION_PROMPT_KEY, PROMPT_KEY, RFQ_TEXT_PROMPT_KEY
 from services.derivatives_payoff import payoff_chart_options
-from services.derivatives_execution.calculations import pending_leg_terms
 from services.derivatives_quotes import (
-    BASIS_OPTIONS, DELTA_UNITS, PERCENT_DELTA_LIMIT, configured_makers, display_quotes, normalize_delta_unit,
-    quote_edit_role, response_entries, save_quote,
+    DELTA_UNITS, PERCENT_DELTA_LIMIT, configured_makers, display_quotes, normalize_delta_unit,
+    quote_edit_role, response_entries, rfq_recipients, save_quote, set_rfq_recipients,
 )
 from services.derivatives_solves import active_solve_legs, solve_choices, validate_forward
-from services.derivatives_rfq_state import LOCAL_TZ, barrier_direction, blank, leg, solved
+from services.derivatives_rfq_state import (
+    LOCAL_TZ, RFQ_PRIORITIES, archive_derivative_rfqs, barrier_direction, blank, derivative_deadline,
+    derivative_rfq_label, leg, rfq_local_date, solved,
+)
 from services.derivatives_strategy import (
     CLASSIFICATION_SCHEMA, MAX_TEXT_LENGTH, STRATEGY_SCHEMA,
     draft_from_strategy, economic_terms, object_schema, strategy_from_draft, unpack_strategy, validate_classification,
 )
+from services.rfq_notifications import capture_quote_notices, local_stamp
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +112,14 @@ def validate_rfq_submission(draft):
     elif type(reference) not in (int, float) or not 0 < reference <= 1e308:
         warnings["reference"] = "Enter a positive reference price."
     legs = draft.get("legs") or []
+    if general_maturity := draft.get("general_maturity"):
+        legs = [{**item, "maturity": general_maturity} for item in legs]
+    if draft.get("priority", "Normal") not in RFQ_PRIORITIES:
+        warnings["priority"] = "Select a valid priority."
+    try:
+        derivative_deadline(draft.get("quote_deadline"), datetime.now(LOCAL_TZ).date())
+    except ValueError as exc:
+        warnings["deadline"] = str(exc)
     if not legs:
         warnings["legs"] = "Add at least one option leg."
     solve_active = any(item.get("solve", "None") != "None" for item in legs)
@@ -130,7 +143,8 @@ def validate_rfq_submission(draft):
     if warnings:
         return warnings, None
     try:
-        normalized = {**draft, "underlying": ticker.strip().upper(), "reference": None if reference == "" else reference}
+        normalized = {**draft, "legs": legs, "underlying": ticker.strip().upper(),
+                      "reference": None if reference == "" else reference}
         if solve_active and zero_cost:
             normalized.update(premium=0, side=None)
         strategy = strategy_from_draft(normalized)
@@ -192,40 +206,77 @@ def reserve_derivative_rfq_id():
         return rfq_id
 
 
-def insert_derivative_rfq(rfq_json, maturity, requester, rfq_text, rfq_id):
+def insert_derivative_rfq(rfq_json, maturity, requester, rfq_text, rfq_id, *, root_id=None, deadline=None, priority="Normal"):
     strategy = rfq_json["result"]
     size, unit = strategy["size"], strategy["size_unit"]
 
-    with closing(sqlite3.connect(DATABASE_PATH)) as conn, conn:
+    with closing(sqlite3.connect(DATABASE_PATH, timeout=30)) as conn, conn:
+        version = None
+        if root_id is not None:
+            conn.execute("BEGIN IMMEDIATE")
+            version, = conn.execute("""
+                SELECT COALESCE(MAX(RFQ_VERSION), 1) + 1 FROM RFQ WHERE RFQ_ROOT_ID = ?
+            """, (root_id,)).fetchone()
+            tag = f"#RFQ-ID-{derivative_rfq_label(rfq_id, root_id, version, padded=True)}#"
+            rfq_text = re.sub(r"^#RFQ-ID-\d+(?:-v\d+)?#\s*", "", rfq_text, count=1, flags=re.IGNORECASE)
+            rfq_text = f"{tag}\n{rfq_text}"
+        now = datetime.now(LOCAL_TZ)
         conn.execute(
             """INSERT INTO RFQ (RFQ_ID, DT_INPUT, USR_INPUT, REQUESTER, CLASS, DIRECTION, TYPE,
-                                SEC_NAME, DT_MATURITY, QTY, VOLUME, "LIMIT", STR_RESPONSE, FL_ACTIVE, RFQ_JSON, RFQ_STR)
-               VALUES (?, ?, ?, ?, 'Derivatives', NULL, 'Mkt Color', ?, ?, ?, ?, NULL, NULL, 1, ?, ?)""",
-            (rfq_id, datetime.now(LOCAL_TZ).isoformat(timespec="seconds"), requester, requester,
+                                SEC_NAME, DT_MATURITY, QTY, VOLUME, "LIMIT", STR_RESPONSE, FL_ACTIVE,
+                                RFQ_JSON, RFQ_STR, RFQ_ROOT_ID, RFQ_VERSION, RFQ_DEADLINE, RFQ_PRIORITY)
+               VALUES (?, ?, ?, ?, 'Derivatives', NULL, 'Mkt Color', ?, ?, ?, ?, NULL, NULL, 1, ?, ?, ?, ?, ?, ?)""",
+            (rfq_id, now.isoformat(timespec="seconds"), requester, requester,
              strategy["underlying"], maturity.isoformat(), int(size) if unit == "Shares" else None,
              float(size) if unit == "Financial" else None, json.dumps(rfq_json, ensure_ascii=False, allow_nan=False),
-             rfq_text),
+             rfq_text, root_id, version, derivative_deadline(deadline, now.date()), priority),
         )
+    return derivative_rfq_label(rfq_id, root_id, version)
 
 
-@callback(Output("dp-saved-records", "data"), Input("rfq-tabs", "value"),
-          Input("current-user", "data"), Input("dp-create-status", "children"), Input("rfq-refresh", "data"), Input("dp-quote-revision", "data"))
-def load_saved_derivative_rfqs(tab, current_user, _status, _refresh, _quotes=None):
+@callback(Output("dp-archive-day", "data"), Input("rfq-live-interval", "n_intervals"),
+          Input("rfq-tabs", "value"), State("dp-archive-day", "data"))
+def check_derivative_day(_tick, tab, previous):
+    today = datetime.now(LOCAL_TZ).date().isoformat()
+    if tab != "derivatives" or today == previous:
+        raise PreventUpdate
+    return today
+
+
+@callback(Output("dp-saved-records", "data"), Output("dp-saved-signature", "data"), Input("rfq-tabs", "value"),
+          Input("current-user", "data"), Input("dp-create-status", "children"), Input("rfq-refresh", "data"),
+          Input("dp-quote-revision", "data"), Input("dp-priority-revision", "data"), Input("dp-archive-day", "data"),
+          Input("rfq-live-interval", "n_intervals"), State("dp-saved-signature", "data"))
+def load_saved_derivative_rfqs(tab, current_user, _status, _refresh, _quotes, _priority, _day, _tick, previous):
+    polling = ctx.triggered_id == "rfq-live-interval"
+    if tab != "derivatives":
+        if polling:
+            raise PreventUpdate
+        return [], None
     profile = current_profile(current_user, DATABASE_PATH)
-    if tab != "derivatives" or not profile:
-        return []
+    if not profile:
+        return [], None
+    now = datetime.now(LOCAL_TZ)
     try:
-        with closing(sqlite3.connect(DATABASE_PATH)) as conn:
+        with closing(sqlite3.connect(DATABASE_PATH)) as conn, conn:
+            archive_derivative_rfqs(conn, now)
             makers = configured_makers(conn)
-            rows = conn.execute('''SELECT RFQ_ID, REQUESTER, SEC_NAME, DT_MATURITY, QTY, VOLUME, DT_INPUT, FL_ACTIVE, RFQ_JSON, STR_RESPONSE, RFQ_STR
+            rows = conn.execute('''SELECT RFQ_ID, REQUESTER, SEC_NAME, DT_MATURITY, QTY, VOLUME, DT_INPUT, FL_ACTIVE,
+                                           RFQ_JSON, STR_RESPONSE, RFQ_STR, RFQ_ROOT_ID, RFQ_VERSION, RFQ_PRIORITY, RFQ_DEADLINE
                                     FROM RFQ WHERE CLASS = 'Derivatives' AND TYPE = 'Mkt Color'
                                     ORDER BY DT_INPUT DESC, RFQ_ID DESC''').fetchall()
     except sqlite3.Error:
         logger.exception("Could not load saved derivatives RFQs")
-        return []
-    records = []
+        if polling:
+            raise PreventUpdate
+        return [], None
     can_edit_quotes = quote_edit_role(profile)
-    for rfq_id, requester, ticker, maturity, qty, volume, created, active, strategy_json, responses, rfq_text in rows:
+    signature = sha256(json.dumps((now.date().isoformat(), can_edit_quotes, sorted(makers), rows)).encode()).hexdigest()
+    if polling and signature == previous:
+        raise PreventUpdate
+    records = []
+    for (rfq_id, requester, ticker, maturity, qty, volume, created, active, strategy_json,
+         responses, rfq_text, root_id, version, priority, deadline) in rows:
         draft = {**blank(), "strategy": "Market Color", "legs": []}
         if strategy_json:
             try:
@@ -233,14 +284,22 @@ def load_saved_derivative_rfqs(tab, current_user, _status, _refresh, _quotes=Non
             except ValueError as exc:
                 draft["strategy_issue"] = str(exc)
                 logger.warning("Invalid saved strategy on derivatives RFQ %s", rfq_id)
-        records.append({**draft, "id": rfq_id, "persisted": True, "requester": requester,
+        day = rfq_local_date(created)
+        stamp = local_stamp(deadline)
+        entries = response_entries(responses)
+        records.append({**draft, "id": rfq_id, "display_id": derivative_rfq_label(rfq_id, root_id, version),
+                        "persisted": True, "requester": requester,
                         "underlying": ticker or "", "saved_maturity": maturity, "rfq_text": rfq_text,
                         "size": qty if qty is not None else volume, "size_unit": "Shares" if qty is not None else "Financial",
                         "created_at": created, "time": created[11:16] if created else "—",
-                        "quotes": display_quotes(response_entries(responses), include_commentary=can_edit_quotes),
+                        "priority": priority if priority in RFQ_PRIORITIES else "Normal",
+                        "deadline": stamp.isoformat() if stamp else None,
+                        "quote_deadline": stamp.strftime("%H:%M") if stamp else "",
+                        "quotes": display_quotes(entries, include_commentary=can_edit_quotes),
                         "quote_makers": sorted(makers) if draft["legs"] and can_edit_quotes else [],
-                        "closed": not active})
-    return records
+                        "can_renew": bool(draft["legs"] and day is not None and day < now.date()),
+                        "closed": not active or day != now.date()})
+    return records, signature
 
 
 
@@ -261,7 +320,7 @@ def number(data, name, label, *, identity="general", readonly=False, disabled=Fa
     value = data.get(name)
     wrapper = field(label, dmc.NumberInput(id=cid(name, identity), value=value if value is not None else "",
         readOnly=readonly, disabled=disabled, hideControls=True, size="xs", debounce=debounce,
-        thousandSeparator="," if name=="size" else False, **kwargs),cls)
+        thousandSeparator="," if name in ("size", "reference") else False, **kwargs),cls)
     if identity!="general":
         wrapper.id={"type":"dp-number-wrap","leg":identity,"field":name}
     return wrapper
@@ -310,7 +369,7 @@ def option_leg(data, item, index, readonly):
         segment({"exercise_style":item.get("exercise_style","European")},"exercise_style","Exercise style",
                 ["American","European"],identity=identity,readonly=readonly,cls="dp-exercise-style"),
         field("Maturity",dmc.DatePickerInput(id=cid("maturity",identity),value=item["maturity"],valueFormat="DD/MM/YYYY",
-            disabled=readonly, size="xs", clearable=True, popoverProps={"zIndex":2200})),
+            disabled=readonly or bool(data.get("general_maturity")), size="xs", clearable=True, popoverProps={"zIndex":2200})),
         toggle("barrier", "Barrier"),
         toggle("solve", "Link to existing solve" if linking else "Solve",
                bool(linking and selected["solve"] not in choices)),
@@ -352,10 +411,16 @@ def strategy_builder(data, readonly=False):
     return [
         html.Div("GENERAL INFORMATION",className="dp-section-label"),
         html.Div(className="dp-general",children=[
-            field("Underlying",dmc.TextInput(id=cid("underlying"),value=data["underlying"],readOnly=readonly,size="xs",placeholder="e.g. PETR4")),
+            field("Underlying",dmc.TextInput(id=cid("underlying"),value=data["underlying"],readOnly=readonly,size="xs",
+                  placeholder="e.g. PETR4"),"dp-underlying-field"),
             number(data, "reference", "Reference price", readonly=readonly, cls="dp-reference-field",
                    required=not readonly and reference_price_required(data)),
-            number(data,"size","Size",readonly=readonly,debounce=False),
+            html.Div([
+                number(data,"size","Size",readonly=readonly,debounce=False,cls="dp-size-field"),
+                field("Maturity", dmc.DatePickerInput(id=cid("general_maturity"), value=data.get("general_maturity"),
+                      valueFormat="DD/MM/YYYY", clearable=True, disabled=readonly, size="xs",
+                      popoverProps={"zIndex": 2200}), "dp-maturity-field"),
+            ],className="dp-size-maturity"),
             segment(data,"size_unit","Size unit",["Shares","Financial"],readonly=readonly),
             field("Global quote unit",html.Div([
                 dmc.SegmentedControl(id=cid("unit"),data=[{"label":"$","value":"Nominal"},{"label":"%","value":"Percentage"}],value=data["unit"],disabled=readonly,size="xs"),
@@ -507,21 +572,23 @@ def preview(data, *, common_terms=False):
     ])
 
 
-def grid_columns(makers):
+def grid_columns(makers, *, archived=False, can_archive=False):
     # Text/numbers remain available to AG Grid; renderers only change presentation.
-    specs = [("ID","rfq_id",70,None), ("Requester","requester",104,None), ("Time","time",64,None),
+    specs = [("ID","display_id",68,None), ("Priority","priority",45,"DerivativeRfqPriority"),
+             ("Time","time",64,None), ("Requester","requester",104,None),
              ("Underlying","underlying",116,"DerivativeRfqUnderlying"),
              ("Strategy","strategy",200,"DerivativeRfqStrategy"),
              ("Size","size_value",94,"DerivativeRfqTwoLine"),
              ("Maturity","expiry",112,"DerivativeRfqTwoLine"),
-             ("Quote","quote_label",142,"DerivativeRfqCategory")]
+             ("Quote","quote_label",142,"DerivativeRfqCategory"),
+             ("Timer","deadline",98,"DerivativeRfqTimer")]
     columns=[]
     for label,key,width,renderer in specs:
-        col=dict(headerName=label,field=key,width=width,flex=0,minWidth=min(width,80),
+        col=dict(headerName=label,field=key,width=width,flex=0,minWidth=min(width,80),sortable=False,filter=False,resizable=False,
                  headerClass="dp-info-header",cellClass="dp-info-cell")
         if renderer:
             col["cellRenderer"]=renderer
-        if key in ("rfq_id","requester","time","underlying","strategy"):
+        if key in ("display_id","priority","requester","time","underlying","strategy"):
             col["pinned"]="left"
         if key in ("size_value","expiry"):
             col["cellRendererParams"]={"secondary":"size_unit_label" if key=="size_value" else "borrow_label"}
@@ -529,20 +596,27 @@ def grid_columns(makers):
             col["tooltipField"]="structure_text"
         if key=="requester":
             col["tooltipField"]="requester"
-        if key=="rfq_id":
-            # The bond grid hides rfq_id. Keep its AG Grid state separate.
-            col.update(colId="derivatives_trade_id",hide=False,lockPinned=True,lockPosition="left",tooltipField="rfq_id")
+        if key=="display_id":
+            # Keep the displayed version label separate from the numeric row key.
+            col.update(colId="derivatives_trade_id", hide=False, lockPinned=True,
+                       lockPosition="left", tooltipField=key)
         if key=="expiry":
             col["tooltipField"]="maturities_text"
+        if key == "priority":
+            col.update(sortable=True, editable=not archived, headerName="", headerTooltip="Priority",
+                       tooltipField=key, cellClass="dp-info-cell dp-priority-cell",
+                       comparator={"function": "derivativeRfqPriorityOrder(valueA, valueB)"},
+                       cellEditor="agSelectCellEditor", cellEditorParams={"values": list(RFQ_PRIORITIES)})
         columns.append(col)
     columns.append(dict(headerName="Actions", colId="derivatives_actions", field="execution_status",
-                        width=100, minWidth=96, flex=0, sortable=False, filter=False,
+                        width=130 if archived or can_archive else 100,
+                        minWidth=125 if archived or can_archive else 96, flex=0, sortable=False, filter=False, resizable=False,
                         headerClass="dp-info-header", cellClass="dp-info-cell",
-                        cellRenderer="DerivativeRowActions"))
+                        cellRenderer="DerivativeRowActions", cellRendererParams={"canArchive": can_archive}))
     quotes=[]
     for index,maker in enumerate(makers):
         quotes.append(dict(headerName=maker,headerTooltip=maker,field="mm_"+maker,minWidth=80,flex=1,
-            cellDataType=False,sortable=False,filter=False,cellRenderer="DerivativeRfqQuote",
+            cellDataType=False,sortable=False,filter=False,resizable=False,cellRenderer="DerivativeRfqQuote",
             headerClass="dp-mm-header dp-mm-"+str(index%2)+(" dp-mm-first" if index==0 else ""),cellClass="dp-mm-cell"+(" dp-mm-first" if index==0 else ""),
             cellRendererParams={"maker":maker}))
     return [dict(headerName="RFQ Information",headerClass="dp-info-group",children=columns),
@@ -564,7 +638,8 @@ def compact_leg(item,unit):
     return text
 
 
-def grid_rows(records):
+def grid_rows(records, *, show_received=True):
+    private_quote_fields = {"commentary"} if show_received else {"commentary", "received_rfq"}
     result=[]
     for d in records:
         selected=solved(d)
@@ -578,8 +653,10 @@ def grid_rows(records):
             structure_text += " (" + d["unit"].lower() + ")"
         size=d["size"]
         size_text=compact_size(size)
-        result.append(dict(id=d["id"],rfq_id=d["id"],prototype=True,persisted=True,time=d["time"],underlying=d["underlying"],
+        result.append(dict(id=d["id"],rfq_id=d["id"],display_id=d.get("display_id", str(d["id"])),
+            can_renew=d["closed"] and d.get("can_renew", False),prototype=True,persisted=True,time=d["time"],underlying=d["underlying"],
             strategy=d["strategy"],requester=d.get("requester") or "—",reference=d["reference"],legs=d["legs"],
+            priority=d.get("priority", "Normal"), deadline=d.get("deadline"),
             structure_text=d.get("strategy_issue") or structure_text, rfq_text=d.get("rfq_text"),
             size_value=size,size_text=size_text,size_unit_label="Shares" if d["size_unit"]=="Shares" else "Financial",
             expiry=expiry,maturities_text=expiry,
@@ -588,38 +665,31 @@ def grid_rows(records):
             unit=d["unit"],quote_kind=expected(d),
             quote_makers=d.get("quote_makers", []), economic_solve=bool(selected),
             has_best_quote=any(q and q.get("best") is True for q in d["quotes"].values()),
-            **{"mm_"+maker: {key: value for key, value in q.items() if key != "commentary"} if q else q
+            **{"mm_"+maker: {key: value for key, value in q.items() if key not in private_quote_fields} if q else q
                for maker,q in d["quotes"].items()}))
     return result
 
 
-QUOTE_EXECUTION_FIELDS = ("reference", "size", "solve_treatment", "percentage_basis",
-                          "target_premium_basis", "pending_terms")
-
-
-def quote_pricing_basis(label, field_name):
-    return field(label, dmc.SegmentedControl(id=f"dp-quote-{field_name}", size="xs",
-                 data=[{"value": "", "label": "Default"}, *[
-                     {"value": key, "label": name} for key, name in BASIS_OPTIONS
-                 ]]))
-
-
 def quote_editor_layout():
     return dmc.Modal(id="dp-quote-modal", opened=False, title="Market maker quote", size="min(1120px, 94vw)",
-                     centered=True, keepMounted=True, zIndex=2100, classNames={"content": "dp-quote-modal"}, children=[
+                     centered=True, zIndex=2100, classNames={"content": "dp-quote-modal"}, children=[
         dcc.Store(id="dp-quote-context"),
         html.Div([
             html.Section(id="dp-quote-preview", className="dp-quote-panel dp-quote-preview"),
             html.Div([
                 html.Section([
-                    html.H3("Market maker response"),
+                    html.Div([
+                        html.H3("Market maker response"),
+                        html.Button("New Quote", id="dp-quote-new", type="button",
+                                    className="dp-quote-new", style={"display": "none"}),
+                    ], className="dp-quote-heading"),
                     field("Response", dmc.SegmentedControl(id="dp-quote-status", size="xs", data=[
                         {"value": "ACTIVE", "label": "Quote"}, {"value": "PASS", "label": "Pass"},
                     ], value="ACTIVE")),
                     html.Div([
                         html.Div([
                             field(html.Span(id="dp-quote-value-label"),
-                                  dmc.NumberInput(id="dp-quote-value", hideControls=True, min=0, size="xs")),
+                                  dmc.NumberInput(id="dp-quote-value", value="", hideControls=True, min=0, size="xs")),
                             html.Div([
                                 html.Div(field("Premium side", dmc.SegmentedControl(id="dp-quote-side", size="xs",
                                          data=["Bid", "Ask"])), id="dp-quote-premium-side"),
@@ -630,27 +700,11 @@ def quote_editor_layout():
                         ], className="dp-quote-terms"),
                         html.P(id="dp-quote-unit-warning", role="status", className="dp-quote-unit-warning"),
                         html.Div([
-                            field("Delta (optional)", dmc.NumberInput(id="dp-quote-delta", hideControls=True, size="xs",
+                            field("Delta (optional)", dmc.NumberInput(id="dp-quote-delta", value="", hideControls=True, size="xs",
                                   min=-PERCENT_DELTA_LIMIT, max=PERCENT_DELTA_LIMIT, clampBehavior="strict")),
                             field("Delta unit", dmc.SegmentedControl(id="dp-quote-delta-unit", size="xs",
                                   value="Percentage", data=[{"value": unit, "label": label} for unit, label in DELTA_UNITS.items()])),
                         ], className="dp-quote-delta"),
-                        html.Details([
-                            html.Summary("Quote execution terms"),
-                            html.P("Optional. A blank quote reference uses the original RFQ reference."),
-                            html.P("Default pricing uses Delta Avg. Price for percentage terms and keeps nominal terms fixed."),
-                            html.Div([
-                                field("Quote reference", dmc.NumberInput(id="dp-quote-reference", min=0, size="xs", hideControls=True)),
-                                field("Quoted options", dmc.NumberInput(id="dp-quote-size", min=0, size="xs", hideControls=True,
-                                                                        allowDecimal=False)),
-                            ], className="dp-quote-delta"),
-                            html.Div(quote_pricing_basis("Solved term", "solve_treatment"), id="dp-quote-solve-treatment-wrap"),
-                            html.Div(quote_pricing_basis("Original percentage terms", "percentage_basis"),
-                                     id="dp-quote-percentage-basis-wrap"),
-                            html.Div(quote_pricing_basis("Percentage target premium", "target_premium_basis"),
-                                     id="dp-quote-target-basis-wrap"),
-                            field("Leg terms to reconfirm", dcc.Checklist(id="dp-quote-pending_terms")),
-                        ], className="dp-quote-execution-terms"),
                         dmc.Checkbox(id="dp-quote-best", label="Mark as best quote", color="green", checked=False, size="xs"),
                     ], id="dp-quote-fields", className="dp-quote-fields"),
                 ], className="dp-quote-panel dp-quote-response"),
@@ -668,12 +722,61 @@ def quote_editor_layout():
 
 layout=html.Div(id="rfq-derivatives-prototype",className="dp-page dp-embedded",style={"display":"none"},children=[
     quote_editor_layout(),
+    dcc.Store(id="dp-timer-target"),
+    dmc.Modal(id="dp-timer-modal", title="Quote Deadline", opened=False, size="xs", centered=True, zIndex=2100,
+              children=[
+                  dmc.TimePicker(id="dp-timer-value", label="São Paulo time", format="24h", withSeconds=False, size="sm"),
+                  html.P(id="dp-timer-error", role="alert", className="dp-quote-error"),
+                  dmc.Group([
+                      dmc.Button("Remove deadline", id="dp-timer-remove", variant="subtle", size="xs"),
+                      dmc.Button("Save deadline", id="dp-timer-save", size="xs"),
+                  ], justify="space-between", mt="md"),
+              ]),
+    dcc.Store(id="dp-share-context"),
+    dcc.Store(id="dp-share-selection-times"),
+    dcc.Store(id="dp-saved-signature"),
+    dmc.Modal(id="dp-share-modal", opened=False, size="60vw", centered=True, zIndex=2100,
+              closeOnClickOutside=True, children=[
+                  html.Div([
+                      html.Div([
+                          html.Section([
+                              html.H3("Strategy Preview"),
+                              html.Div(id="dp-share-preview"),
+                          ], className="dp-share-panel dp-share-message"),
+                          html.Section([
+                              html.Div([html.H3("RFQ text"), html.Div([
+                                  html.Button(DashIconify(icon="tabler:copy", width=15), id="dp-share-copy",
+                                              type="button", title="Copy RFQ text", className="dp-share-copy",
+                                              **{"aria-label": "Copy RFQ text"}),
+                                  html.Span(id="dp-share-copy-status", role="status"),
+                              ], className="dp-share-copy-control")], className="dp-share-heading"),
+                              html.Pre(id="dp-share-text"),
+                          ], className="dp-share-panel dp-share-message"),
+                      ], className="dp-share-review"),
+                      html.Section([
+                          html.H3("Market makers"), html.P(id="dp-share-guidance"),
+                          dcc.Checklist(id="dp-share-makers", className="dp-share-makers"),
+                      ], className="dp-share-panel"),
+                  ], className="dp-share-layout"),
+                  html.P(id="dp-share-error", role="alert", className="dp-quote-error"),
+              ]),
+    dcc.Store(id="dp-archive-day"),
+    dcc.Store(id="dp-renew-source"),
+    dmc.Modal(id="dp-renew-modal", opened=False, title="Refresh Derivatives RFQ", size="min(760px, 94vw)", centered=True, zIndex=2050,
+              children=html.Div([
+                  html.Div(id="dp-renew-preview", className="dp-quote-panel"),
+                  dmc.NumberInput(id="dp-renew-reference", label="Reference price",
+                                  description="The other strategy terms carry over from the selected RFQ.",
+                                  min=0, hideControls=True),
+                  html.P(id="dp-renew-error", role="alert", className="dp-quote-error"),
+                  dmc.Button("Create Refreshed RFQ", id="dp-renew-submit", style={"justifySelf": "end"}),
+              ], className="dp-quote-form")),
     dcc.Store(id="dp-draft",data={"mode":"CREATE","data":blank()}),
-    dcc.Store(id="dp-saved-records"),dcc.Store(id="dp-quote-revision"),dcc.Store(id="dp-builder-signature"),dcc.Store(id="dp-copy-grid-result"),dcc.Store(id="dp-payoff-context"),dcc.Store(id="dp-ui-sync"),
+    dcc.Store(id="dp-saved-records"),dcc.Store(id="dp-quote-revision"),dcc.Store(id="dp-priority-revision"),
+    dcc.Store(id="dp-builder-signature"),dcc.Store(id="dp-copy-grid-result"),dcc.Store(id="dp-payoff-context"),dcc.Store(id="dp-ui-sync"),
     html.Div(className="dp-toolbar",children=[
         dmc.TextInput(id="dp-search",placeholder="Search underlying, strategy…",size="xs",w=235),
         html.Details([html.Summary("Market makers"),dcc.Checklist(id="dp-makers",options=[],value=[])],className="dp-makers-menu"),
-        html.Small(id="dp-count",className="dp-muted"),
     ]),
     html.Div(id="dp-grid-message",className="dp-muted",role="status"),
     html.Div(id="dp-create-status",className="dp-muted",role="status"),
@@ -682,7 +785,7 @@ layout=html.Div(id="rfq-derivatives-prototype",className="dp-page dp-embedded",s
     dcc.Store(id="dp-feedback-history"),
     dcc.Store(id="dp-submission-focus"),
     dcc.Interval(id="dp-submission-poll", interval=350, disabled=True),
-    dmc.Modal(id="dp-modal",opened=False,title="New Derivatives RFQ",size="89vw",zIndex=2000,keepMounted=True,
+    dmc.Modal(id="dp-modal",opened=False,title="New Derivatives RFQ",size="89vw",zIndex=2000,keepMounted=True,closeOnClickOutside=False,
         classNames={"content":"rfq-modal-content dp-modal-content","header":"rfq-modal-header dp-modal-header","body":"rfq-modal-body dp-modal-body"},children=[
             html.Div(id="dp-modal-workspace", children=[
                 html.Div(id="dp-modal-columns",className="dp-modal-columns",children=[
@@ -725,7 +828,14 @@ layout=html.Div(id="rfq-derivatives-prototype",className="dp-page dp-embedded",s
                         html.Div(id="dp-modal-message",className="dp-message",role="alert"),
                     ]),
                 ]),
-                html.Footer([html.Button("Cancel",id="dp-cancel",className="rfq-secondary-btn"),
+                html.Footer([
+                    html.Fieldset([
+                        field("Quote Deadline", dmc.TimePicker(id=cid("quote_deadline"), value="", format="24h",
+                              withSeconds=False, clearable=True, size="xs"), "dp-deadline-field"),
+                        field("Priority", dmc.SegmentedControl(id=cid("priority"), data=list(RFQ_PRIORITIES),
+                              value="Normal", size="xs"), "dp-priority-field"),
+                    ], id="dp-footer-lock", className="dp-builder-lock dp-footer-controls"),
+                    html.Button("Close",id="dp-cancel",className="rfq-secondary-btn",style={"display":"none"}),
                     html.Button("Create RFQ",id="dp-create",className="rfq-primary-btn")],className="dp-footer"),
             ]),
             html.Div(html.Div([
@@ -742,10 +852,16 @@ layout=html.Div(id="rfq-derivatives-prototype",className="dp-page dp-embedded",s
 
 def show_grid(records, active, makers, current_user, execution_statuses=None):
     visible = [record for record in records if record["closed"] == (not active)]
-    rows = grid_rows(visible)
+    ugm = quote_edit_role(current_user)
+    rows = grid_rows(visible, show_received=ugm)
+    if not active:
+        for row, record in zip(rows, visible):
+            day = rfq_local_date(record.get("created_at"))
+            row["rfq_archive_day"] = day.isoformat() if day else None
     from services.derivatives_execution.workflow import execution_eligible, execution_role
 
     execution = isinstance(current_user, dict) and execution_role(current_user)
+    can_archive = active and ugm
     if execution:
         states = execution_statuses or {}
         for row, record in zip(rows, visible):
@@ -753,7 +869,170 @@ def show_grid(records, active, makers, current_user, execution_statuses=None):
             requested_size = "qty" if record["size_unit"] == "Shares" else "volume"
             if recorded or execution_eligible({"strategy": record, requested_size: record["size"]}):
                 row["execution_status"] = recorded or "Not started"
-    return rows, grid_columns(makers)
+    if not active:
+        rows.sort(key=lambda row: row["rfq_archive_day"] or "", reverse=True)
+    return rows, grid_columns(makers, archived=not active, can_archive=can_archive)
+
+
+@callback(Output("dp-priority-revision", "data"), Input("rfq-grid", "cellValueChanged"),
+          State("rfq-tabs", "value"), State("current-user", "data"),
+          prevent_initial_call=True)
+def save_derivative_priority(changes, tab, user):
+    if tab != "derivatives" or not current_profile(user, DATABASE_PATH):
+        raise PreventUpdate
+    updates = []
+    for event in changes if isinstance(changes, list) else [changes] if changes else []:
+        value = event.get("newValue", event.get("value"))
+        identifier = (event.get("data") or {}).get("rfq_id")
+        if event.get("colId") == "priority" and type(identifier) is int and value in RFQ_PRIORITIES:
+            updates.append((value, identifier))
+    if not updates:
+        raise PreventUpdate
+    with closing(sqlite3.connect(DATABASE_PATH)) as conn, conn:
+        saved = conn.executemany("""
+            UPDATE RFQ SET RFQ_PRIORITY=? WHERE RFQ_ID=? AND CLASS='Derivatives' AND TYPE='Mkt Color' AND FL_ACTIVE=1
+        """, updates)
+        if not saved.rowcount:
+            raise PreventUpdate
+    return datetime.now(LOCAL_TZ).isoformat()
+
+
+@callback(Output("dp-timer-modal", "opened"), Output("dp-timer-target", "data"),
+          Output("dp-timer-value", "value"), Output("dp-timer-error", "children"),
+          Output("rfq-refresh", "data", allow_duplicate=True),
+          Input("rfq-grid", "cellRendererData"), Input("dp-timer-save", "n_clicks"), Input("dp-timer-remove", "n_clicks"),
+          State("dp-timer-target", "data"), State("dp-timer-modal", "opened"), State("dp-timer-value", "value"),
+          State("rfq-tabs", "value"), State("current-user", "data"), State("rfq-refresh", "data"),
+          prevent_initial_call=True)
+def edit_derivative_deadline(event, _save, _remove, target, opened, value, tab, user, refresh):
+    if tab != "derivatives" or not current_profile(user, DATABASE_PATH):
+        raise PreventUpdate
+    opening = ctx.triggered_id == "rfq-grid"
+    if opening:
+        request = (event or {}).get("value") or {}
+        if request.get("action") != "deadline":
+            raise PreventUpdate
+        target = request.get("id")
+    if type(target) is not int or (not opening and not opened):
+        raise PreventUpdate
+    try:
+        with closing(sqlite3.connect(DATABASE_PATH)) as conn, conn:
+            if not opening:
+                conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("""
+                SELECT DT_INPUT, RFQ_DEADLINE FROM RFQ
+                WHERE RFQ_ID=? AND CLASS='Derivatives' AND TYPE='Mkt Color' AND FL_ACTIVE=1
+            """, (target,)).fetchone()
+            day = rfq_local_date(row[0]) if row else None
+            if day != datetime.now(LOCAL_TZ).date():
+                if opening:
+                    raise PreventUpdate
+                return no_update, no_update, no_update, "This RFQ is no longer active.", no_update
+            if opening:
+                deadline = local_stamp(row[1])
+                return True, target, deadline.strftime("%H:%M") if deadline else "", "", no_update
+            deadline = derivative_deadline(None if ctx.triggered_id == "dp-timer-remove" else value, day)
+            conn.execute("UPDATE RFQ SET RFQ_DEADLINE=? WHERE RFQ_ID=?", (deadline, target))
+    except (sqlite3.Error, ValueError) as exc:
+        if opening:
+            raise PreventUpdate
+        message = str(exc) if isinstance(exc, ValueError) else "Could not save the quote deadline. Try again."
+        return no_update, no_update, no_update, message, no_update
+    return False, None, "", "", (refresh or 0) + 1
+
+
+@callback(Output("dp-share-modal", "opened"), Output("dp-share-context", "data"),
+          Output("dp-share-modal", "title"), Output("dp-share-text", "children"),
+          Output("dp-share-preview", "children"),
+          Output("dp-share-guidance", "children"),
+          Output("dp-share-makers", "options"), Output("dp-share-makers", "value"),
+          Output("dp-share-error", "children"), Output("dp-quote-revision", "data", allow_duplicate=True),
+          Input("rfq-grid", "cellRendererData"), Input("dp-share-modal", "opened"),
+          State("dp-share-context", "data"), State("dp-share-makers", "value"), State("dp-share-selection-times", "data"),
+          State("rfq-tabs", "value"), State("current-user", "data"), prevent_initial_call=True)
+def share_derivative_rfq(event, opened, context, selected, selection_times, tab, user):
+    profile = current_profile(user, DATABASE_PATH)
+    if tab != "derivatives" or not profile:
+        raise PreventUpdate
+    request = (event or {}).get("value") or {}
+    opening = ctx.triggered_id == "rfq-grid"
+    if opening:
+        if request.get("action") != "share" or type(request.get("id")) is not int:
+            raise PreventUpdate
+        identifier = request["id"]
+    else:
+        if opened or not context or not context.get("editable") or not quote_edit_role(profile):
+            raise PreventUpdate
+        identifier = context["id"]
+    now = datetime.now(LOCAL_TZ)
+    try:
+        with closing(sqlite3.connect(DATABASE_PATH, timeout=10)) as conn, conn:
+            if not opening:
+                conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("""
+                SELECT DT_INPUT, FL_ACTIVE, RFQ_STR, RFQ_ROOT_ID, RFQ_VERSION, STR_RESPONSE, RFQ_JSON
+                FROM RFQ WHERE RFQ_ID = ? AND CLASS = 'Derivatives' AND TYPE = 'Mkt Color'
+            """, (identifier,)).fetchone()
+            if not row or not row[2]:
+                raise PreventUpdate
+            active = row[1] and rfq_local_date(row[0]) == now.date()
+            editable = bool(active and quote_edit_role(profile))
+            makers = configured_makers(conn)
+            entries = response_entries(row[5])
+            saved = rfq_recipients(entries)
+            if opening:
+                initial = sorted(saved & makers)
+                context = {"id": identifier, "editable": editable, "initial": initial, "opened_at": now.isoformat()}
+                options = [{"label": maker, "value": maker, "disabled": not editable} for maker in sorted(makers)]
+                label = derivative_rfq_label(identifier, row[3], row[4])
+                guidance = "Selections are saved when you close." if editable else "Market makers selected for this RFQ."
+                try:
+                    strategy = unpack_strategy(json.loads(row[6] or "null"), saved=True)
+                    summary = preview(draft_from_strategy(strategy))
+                except (ValueError, TypeError):
+                    summary = html.P("No saved strategy preview is available for this RFQ.")
+                return True, context, f"Share RFQ {label}", row[2], summary, guidance, options, initial, "", no_update
+            if not editable:
+                return no_update, None, *([no_update] * 8)
+            initial = set(context["initial"]) & makers
+            checked = set(selected or []) & makers
+            updated = (saved | (checked - initial)) - (initial - checked)
+            timestamps = (selection_times or {}).get("times", {}) if (
+                (selection_times or {}).get("opened_at") == context.get("opened_at")
+            ) else {}
+            marked_at = {}
+            for maker in (checked - initial) & (updated - saved):
+                stamp = now
+                try:
+                    captured = datetime.fromisoformat(timestamps.get(maker, ""))
+                    if captured.tzinfo is not None:
+                        stamp = captured.astimezone(LOCAL_TZ)
+                except (ValueError, TypeError):
+                    pass
+                marked_at[maker] = stamp.isoformat(timespec="milliseconds")
+            before = json.dumps(entries, ensure_ascii=False)
+            set_rfq_recipients(entries, makers, updated, marked_at=marked_at)
+            after = json.dumps(entries, ensure_ascii=False)
+            changed = before != after
+            if changed:
+                conn.execute("UPDATE RFQ SET STR_RESPONSE = ? WHERE RFQ_ID = ?", (after, identifier))
+                capture_quote_notices(conn, identifier, now)
+    except sqlite3.Error:
+        logger.exception("Could not load or save RFQ market-maker selections")
+        if opening:
+            raise PreventUpdate
+        return True, *([no_update] * 7), "Could not save market-maker selections. Close to try again.", no_update
+    return no_update, None, *([no_update] * 7), datetime.now(LOCAL_TZ).isoformat() if changed else no_update
+
+
+clientside_callback(ClientsideFunction("derivativeRfq", "copySharedRfq"),
+                    Output("dp-share-copy-status", "children"), Input("dp-share-copy", "n_clicks"),
+                    Input("dp-share-context", "data"), State("dp-share-text", "children"),
+                    prevent_initial_call=True)
+clientside_callback(ClientsideFunction("derivativeRfq", "trackSharedRfqSelections"),
+                    Output("dp-share-selection-times", "data"), Input("dp-share-makers", "value"),
+                    Input("dp-share-context", "data"), State("dp-share-selection-times", "data"),
+                    prevent_initial_call=True)
 
 
 
@@ -772,12 +1051,14 @@ def interact(_new,event,_cancel,_add,deletes,draft,text,tab,saved_records):
         raise PreventUpdate
     trigger=ctx.triggered_id
     if trigger=="dp-cancel":
+        if not draft or draft.get("mode") != "VIEW":
+            raise PreventUpdate
         return no_update,False,None,no_update,""
     if trigger=="rfq-create-btn":
         return {"mode":"CREATE","data":blank()},True,None,no_update,""
     if trigger=="rfq-grid":
         value=(event or {}).get("value") or {}
-        if value.get("action") in ("execute", "quote"):
+        if value.get("action") in ("execute", "quote", "renew", "share", "archive", "deadline"):
             raise PreventUpdate
         row=next((r for r in (saved_records or []) if r["id"]==value.get("id")),None)
         if not row:
@@ -788,7 +1069,7 @@ def interact(_new,event,_cancel,_add,deletes,draft,text,tab,saved_records):
     d=deepcopy(draft["data"])
     d["text"]=text or ""
     if trigger=="dp-add":
-        d["legs"].append(leg())
+        d["legs"].append(leg(maturity=d["general_maturity"]) if d.get("general_maturity") else leg())
     elif isinstance(trigger,dict) and trigger["type"] == "dp-delete":
         if not any(deletes or []):
             raise PreventUpdate
@@ -798,6 +1079,84 @@ def interact(_new,event,_cancel,_add,deletes,draft,text,tab,saved_records):
     else:
         raise PreventUpdate
     return {"mode":"CREATE","data":d},no_update,no_update,no_update,no_update
+
+
+def read_renewal_source(rfq_id):
+    if type(rfq_id) is not int:
+        raise ValueError("Select an archived derivatives RFQ.")
+    with closing(sqlite3.connect(DATABASE_PATH)) as conn:
+        row = conn.execute("""
+            SELECT DT_INPUT, RFQ_JSON, COALESCE(RFQ_ROOT_ID, RFQ_ID), RFQ_VERSION
+            FROM RFQ WHERE RFQ_ID = ? AND CLASS = 'Derivatives' AND TYPE = 'Mkt Color'
+        """, (rfq_id,)).fetchone()
+    day = rfq_local_date(row[0]) if row else None
+    if day is None or day >= datetime.now(LOCAL_TZ).date():
+        raise ValueError("Only RFQs from a previous São Paulo trading date can be refreshed.")
+    strategy = unpack_strategy(json.loads(row[1] or "null"), saved=True)
+    if not strategy.get("legs"):
+        raise ValueError("The archived RFQ has no saved option legs.")
+    return strategy, row[2], row[3]
+
+
+@callback(Output("dp-renew-modal", "opened"), Output("dp-renew-modal", "title"),
+          Output("dp-renew-source", "data"), Output("dp-renew-reference", "value"),
+          Output("dp-renew-preview", "children"), Output("dp-renew-error", "children"),
+          Input("rfq-grid", "cellRendererData"), State("rfq-tabs", "value"), State("current-user", "data"),
+          prevent_initial_call=True)
+def open_renewal(event, tab, user):
+    request = (event or {}).get("value") or {}
+    if tab != "derivatives" or request.get("action") != "renew" or not current_profile(user, DATABASE_PATH):
+        raise PreventUpdate
+    identifier = request.get("id")
+    try:
+        strategy, root, version = read_renewal_source(identifier)
+    except (ValueError, sqlite3.Error):
+        raise PreventUpdate
+    label = derivative_rfq_label(identifier, root if version is not None else None, version)
+    summary = [
+        html.P(f"{strategy['underlying']} · {strategy['strategy']}", className="dp-quote-strategy"),
+        preview(draft_from_strategy(strategy), common_terms=True),
+    ]
+    return True, f"Refresh RFQ {label}", identifier, strategy["reference"], summary, ""
+
+
+@callback(Output("dp-renew-modal", "opened", allow_duplicate=True),
+          Output("dp-renew-error", "children", allow_duplicate=True),
+          Output("dp-create-status", "children", allow_duplicate=True),
+          Output("rfq-active-switch", "checked", allow_duplicate=True),
+          Output("rfq-activity-btn", "aria-pressed", allow_duplicate=True),
+          Input("dp-renew-submit", "n_clicks"), State("dp-renew-source", "data"),
+          State("dp-renew-reference", "value"), State("rfq-tabs", "value"),
+          State("current-user", "data"), prevent_initial_call=True,
+          running=[(Output("dp-renew-submit", "loading"), True, False),
+                   (Output("dp-renew-modal", "closeOnClickOutside"), False, True),
+                   (Output("dp-renew-modal", "closeOnEscape"), False, True),
+                   (Output("dp-renew-modal", "withCloseButton"), False, True)])
+def renew_derivative_rfq(clicks, source, reference, tab, user):
+    if not clicks or tab != "derivatives" or not (profile := current_profile(user, DATABASE_PATH)):
+        raise PreventUpdate
+    try:
+        strategy, root, _version = read_renewal_source(source)
+        strategy["reference"] = None if reference == "" else reference
+        warnings, prepared = validate_rfq_submission(draft_from_strategy(strategy))
+        if warnings:
+            raise ValueError(" ".join(warnings.values()))
+        _, maturity = prepared
+        requester = profile["user"]
+        classification = strategy.get("classification")
+        if classification is None:
+            classification = classify_derivative_rfq(strategy, requester)
+        rfq_json = {"result": {**economic_terms(strategy), "classification": classification},
+                    "concerns": strategy["concerns"]}
+        identifier = reserve_derivative_rfq_id()
+        text = draft_derivative_rfq_text(rfq_json, requester, identifier)
+        label = insert_derivative_rfq(rfq_json, maturity, requester, text, identifier, root_id=root)
+    except ValueError as exc:
+        return no_update, str(exc), no_update, no_update, no_update
+    except (AIError, LookupError, sqlite3.Error):
+        logger.exception("Could not refresh derivatives RFQ")
+        return no_update, "Could not refresh the RFQ. Try again.", no_update, no_update, no_update
+    return False, "", f"RFQ {label} created.", True, False
 
 
 @callback(
@@ -812,7 +1171,6 @@ def interact(_new,event,_cancel,_add,deletes,draft,text,tab,saved_records):
         (Output("dp-submission-poll", "disabled"), False, True),
         (Output("dp-create", "disabled"), True, False),
         (Output("dp-modal", "closeOnEscape"), False, True),
-        (Output("dp-modal", "closeOnClickOutside"), False, True),
         (Output("dp-modal", "withCloseButton"), False, True),
         (Output("dp-modal", "overlayProps"), {"blur": 3}, {}),
     ],
@@ -859,7 +1217,8 @@ def create_derivative_rfq(clicks, draft, tab, current_user):
         with _submission_lock:
             _submission_phases[draft_id] = 3
         try:
-            insert_derivative_rfq(rfq_json, maturity, requester, rfq_text, rfq_id)
+            insert_derivative_rfq(rfq_json, maturity, requester, rfq_text, rfq_id,
+                                  deadline=data.get("quote_deadline"), priority=data.get("priority", "Normal"))
         except sqlite3.Error:
             logger.exception("Could not save derivatives RFQ")
             return no_update, {**feedback, "error": "Could not save the RFQ. Please try again."}, no_update, no_update
@@ -943,6 +1302,9 @@ def start_derivative_parse(clicks, text, opened, tab, draft):
         raise PreventUpdate
     data = blank()
     data.update(id=draft["data"]["id"], text=text or "")
+    for name in ("priority", "quote_deadline"):
+        if name in draft["data"]:
+            data[name] = draft["data"][name]
     fresh = {"mode":"CREATE", "data":data}
     return fresh, None, fresh
 
@@ -960,8 +1322,8 @@ def start_derivative_parse(clicks, text, opened, tab, draft):
         (Output("dp-create","disabled"),True,False),
         (Output("dp-cancel","disabled"),True,False),
         (Output("dp-builder-lock","disabled"),True,False),
+        (Output("dp-footer-lock","disabled"),True,False),
         (Output("dp-modal","closeOnEscape"),False,True),
-        (Output("dp-modal","closeOnClickOutside"),False,True),
         (Output("dp-modal","withCloseButton"),False,True),
     ],
 )
@@ -1011,6 +1373,9 @@ def parse_derivative_strategy(draft, current_user, opened, tab):
         return no_update, str(exc)
 
     data.update(id=draft["data"]["id"], text=text)
+    for name in ("priority", "quote_deadline"):
+        if name in draft["data"]:
+            data[name] = draft["data"][name]
     count = len(data["legs"])
     partial = strategy["result"] == "partial"
     return {"mode": "CREATE", "data": data}, html.Div([
@@ -1038,8 +1403,9 @@ def show_ai_concerns(draft):
 
 @callback(Output("dp-preview","children"),Output("dp-modal","title"),Output("dp-text","readOnly"),
           Output("dp-text","value"),Output("dp-parse","style"),Output("dp-create","style"),
-          Output("dp-cancel","children"),Output("dp-modal-columns","style"),
-          Output("dp-modal-editor","style"),Output("dp-payoff-panel","style"),Output("dp-ai-panel","style"),Input("dp-draft","data"),State("dp-text","value"))
+          Output("dp-cancel","style"),Output("dp-modal-columns","style"),
+          Output("dp-modal-editor","style"),Output("dp-payoff-panel","style"),Output("dp-ai-panel","style"),
+          Input("dp-draft","data"),State("dp-text","value"))
 def refresh_preview(draft,current_text):
     readonly=draft["mode"]=="VIEW"
     d=draft["data"]
@@ -1048,11 +1414,11 @@ def refresh_preview(draft,current_text):
     columns_style = {"gridTemplateColumns":"minmax(0,1fr)"} if summary_only else {}
     title = "View Derivatives RFQ" if readonly else "New Derivatives RFQ"
     if readonly and d.get("persisted"):
-        title += f" · {d['id']}"
+        title += f" · {d.get('display_id', d['id'])}"
     return (preview(d),title,readonly,
             d["text"] if readonly or not d["text"] else no_update,
             {"display":"none"} if readonly else {},{"display":"none"} if readonly else {},
-            "Close" if readonly else "Cancel",
+            {} if readonly else {"display":"none"},
             columns_style,hidden,hidden,{"display":"none"} if d.get("persisted") else {})
 
 
@@ -1079,43 +1445,53 @@ def refresh_builder(draft,previous):
           Output("dp-quote-delta", "value"), Output("dp-quote-delta-unit", "value"),
           Output("dp-quote-best", "checked"), Output("dp-quote-commentary", "value"),
           Output("dp-quote-preview", "children"), Output("dp-quote-error", "children"),
-          *[Output(f"dp-quote-{key}", "value") for key in QUOTE_EXECUTION_FIELDS],
-          Output("dp-quote-pending_terms", "options"), Output("dp-quote-solve-treatment-wrap", "style"),
-          Output("dp-quote-percentage-basis-wrap", "style"), Output("dp-quote-target-basis-wrap", "style"),
-          Input("rfq-grid", "cellRendererData"), State("rfq-tabs", "value"), State("current-user", "data"),
+          Output("dp-quote-new", "style"),
+          Input("rfq-grid", "cellRendererData"), Input("dp-quote-modal", "opened"), Input("dp-quote-new", "n_clicks"),
+          State("dp-quote-context", "data"), State("rfq-tabs", "value"), State("current-user", "data"),
           State("dp-saved-records", "data"), prevent_initial_call=True)
-def open_quote_editor(event, tab, user, saved):
-    request = (event or {}).get("value") or {}
+def open_quote_editor(event, opened, _new, previous, tab, user, saved):
+    trigger = ctx.triggered_id
+    hidden = {"display": "none"}
+    if trigger == "dp-quote-modal":
+        if opened:
+            raise PreventUpdate
+        return (False, "Market maker quote", None, "ACTIVE", "", "", None, "", {},
+                "", "Percentage", False, "", None, "", hidden)
+    if trigger == "dp-quote-new":
+        if not opened or not previous:
+            raise PreventUpdate
+        request = {**previous, "action": "quote", "mode": "new"}
+    else:
+        request = (event or {}).get("value") or {}
     if tab != "derivatives" or request.get("action") != "quote":
         raise PreventUpdate
     if not quote_edit_role(current_profile(user, DATABASE_PATH)):
         raise PreventUpdate
     rfq_id, maker = request.get("id"), request.get("maker")
     row = next((row for row in (saved or []) if row["id"] == rfq_id), None)
-    if row is None or row["closed"] or maker not in row["quote_makers"]:
+    if (row is None or row["closed"] or rfq_local_date(row.get("created_at")) != datetime.now(LOCAL_TZ).date()
+            or maker not in row["quote_makers"]):
         raise PreventUpdate
-    quote = row["quotes"].get(maker) or {}
+    saved_quote = row["quotes"].get(maker) or {}
+    editing = request.get("mode") != "new" and saved_quote.get("status") in ("ACTIVE", "PASS")
+    quote = saved_quote if editing else {}
     has_solve = bool(solved(row))
-    percentage = row["unit"] == "Percentage"
-    hidden = {"display": "none"}
-    terms = pending_leg_terms(row)
-    execution_values = (quote.get("reference"), quote.get("size"),
-                        quote.get("solve_treatment") or "", quote.get("percentage_basis") or "",
-                        quote.get("target_premium_basis") or "", quote.get("pending_terms", []))
-    context = {"id": rfq_id, "maker": maker, "revision": quote.get("revision"), "requested_unit": row["unit"]}
+    context = {"id": rfq_id, "maker": maker, "revision": saved_quote.get("revision"), "requested_unit": row["unit"],
+               "mode": "edit" if editing else "new"}
     summary = [
         html.H3("Strategy Preview"),
         html.P(" · ".join(text for text in (row["underlying"], row["strategy"]) if text),
                className="dp-quote-strategy"),
         preview(row),
     ]
-    return (True, f"{maker} · RFQ {rfq_id}", context, quote.get("status", "ACTIVE"),
-            quote.get("value"), expected(row), quote.get("unit") or row["unit"],
-            quote.get("side") or row["side"], {"display": "none"} if has_solve else {},
-            quote.get("delta"), normalize_delta_unit(quote.get("delta_unit")), quote.get("best") is True,
-            quote.get("commentary", ""), summary, "", *execution_values,
-            [{"value": key, "label": label} for key, label in terms.items()],
-            {} if has_solve else hidden, {} if percentage else hidden, {} if percentage and has_solve and not row["zero"] else hidden)
+    title = "Edit Quote" if editing else "New Quote"
+    # Empty strings keep Mantine's numeric controls blank instead of retaining their last value.
+    value, delta = quote.get("value"), quote.get("delta")
+    return (True, f"{title} · {maker} · RFQ {row.get('display_id', rfq_id)}", context, quote.get("status", "ACTIVE"),
+            "" if value is None else value, expected(row), quote.get("unit") or row["unit"],
+            quote.get("side") or "", hidden if has_solve else {},
+            "" if delta is None else delta, normalize_delta_unit(quote.get("delta_unit")), quote.get("best") is True,
+            quote.get("commentary", ""), summary, "", {} if editing else hidden)
 
 
 @callback(Output("dp-quote-unit-field", "data-mismatch"), Output("dp-quote-unit-warning", "children"),
@@ -1150,11 +1526,13 @@ def show_quote_fields(status):
           State("dp-quote-side", "value"), State("dp-quote-delta", "value"), State("dp-quote-delta-unit", "value"),
           State("dp-quote-best", "checked"), State("dp-quote-commentary", "value"),
           State("rfq-tabs", "value"), State("current-user", "data"),
-          *[State(f"dp-quote-{key}", "value") for key in QUOTE_EXECUTION_FIELDS],
           prevent_initial_call=True,
-          running=[(Output("dp-quote-save", "disabled"), True, False)])
-def submit_quote_editor(clicks, context, status, value, unit, side, delta, delta_unit, best, commentary, tab, user,
-                        *execution_terms):
+          running=[(Output("dp-quote-save", "disabled"), True, False),
+                   (Output("dp-quote-new", "disabled"), True, False),
+                   (Output("dp-quote-modal", "closeOnEscape"), False, True),
+                   (Output("dp-quote-modal", "closeOnClickOutside"), False, True),
+                   (Output("dp-quote-modal", "withCloseButton"), False, True)])
+def submit_quote_editor(clicks, context, status, value, unit, side, delta, delta_unit, best, commentary, tab, user):
     if not clicks or tab != "derivatives" or not context:
         raise PreventUpdate
     profile = current_profile(user, DATABASE_PATH)
@@ -1164,7 +1542,7 @@ def submit_quote_editor(clicks, context, status, value, unit, side, delta, delta
     if type(rfq_id) is not int:
         raise PreventUpdate
     quote = dict(status=status, value=value, unit=unit, side=side, delta=delta, delta_unit=delta_unit,
-                 best=best, commentary=commentary, **dict(zip(QUOTE_EXECUTION_FIELDS, execution_terms)))
+                 best=best, commentary=commentary)
     try:
         save_quote(DATABASE_PATH, rfq_id, maker, quote, profile, expected_revision=context.get("revision"))
     except (ValueError, sqlite3.Error) as exc:
@@ -1177,21 +1555,16 @@ def submit_quote_editor(clicks, context, status, value, unit, side, delta, delta
           Output("rfq-page","className"),Output("rfq-grid","style"),
           Input("rfq-tabs","value"),Input("dp-search","value"))
 def configure_derivatives_tab(tab,search):
-    options={"suppressHorizontalScroll":tab!="derivatives","singleClickEdit":True,"stopEditingWhenCellsLoseFocus":True,
-             "rowHeight":42,"headerHeight":32,"groupHeaderHeight":32,"quickFilterText":""}
+    options={"singleClickEdit":True,"stopEditingWhenCellsLoseFocus":True,
+             "rowHeight":42,"headerHeight":32,"groupHeaderHeight":30,"quickFilterText":"",
+             "rowClassRules":{"rfq-archive-day-start":{"function":"isRfqArchiveDayStart(params)"}}}
     if tab=="derivatives":
-        options.update(rowHeight=58,headerHeight=32,groupHeaderHeight=30,quickFilterText=search or "",
-                       rowClassRules={"dp-row-best": {"function": "params.data && params.data.has_best_quote"}})
+        options.update(rowHeight=58,headerHeight=32,groupHeaderHeight=30,quickFilterText=search or "")
+        options["rowClassRules"]["dp-row-best"] = {"function": "params.data && params.data.has_best_quote"}
     visible={} if tab=="derivatives" else {"display":"none"}
-    return visible,options,"ag-theme-alpine rfq-grid" + (" dp-grid" if tab=="derivatives" else ""), \
+    return visible,options,"ag-theme-alpine rfq-grid dp-grid" + ("" if tab=="derivatives" else " rfq-bond-grid"), \
         "page-container rfq-page"+(" dp-rfq-page" if tab=="derivatives" else ""), \
         {"height":"704px" if tab=="derivatives" else "672px"}
-
-@callback(Output("dp-count","children"), Input("rfq-active-switch","checked"), Input("dp-saved-records","data"))
-def count_saved_rfqs(active, saved_records):
-    count = sum(row["closed"] == (not active) for row in (saved_records or []))
-    return f"{count} RFQs loaded"
-
 
 @callback(Output("dp-payoff-options","data"),Output("dp-payoff-premium-wrap","style"),Output("dp-payoff-strike-wrap","data-expanded"),Output("dp-payoff-strike-label","children"),Output("dp-payoff-barrier-note","children"),
           Input("dp-draft","data"),Input("dp-payoff-premium","value"),Input("dp-payoff-strike","value"))

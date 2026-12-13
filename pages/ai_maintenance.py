@@ -1,16 +1,16 @@
 """UGM AI Maintenance: usage, versioned prompts, and linked audit explorers."""
 
-from datetime import date, timedelta
+from datetime import date
 import difflib
 import hashlib
 import json
 import logging
 from pathlib import Path
 
-from dash import ALL as DASH_ALL, Input, Output, State, callback, clientside_callback, ctx, dcc, html, no_update, register_page
+from dash import ALL as DASH_ALL, ClientsideFunction, Input, Output, State, callback, clientside_callback, ctx, dcc, html, no_update, register_page
 from dash.exceptions import PreventUpdate
 import dash_ag_grid as dag
-import plotly.graph_objects as go
+import dash_mantine_components as dmc
 
 from services.ai_maintenance import AIMaintenanceService, ALL, UNKNOWN, LOCAL_TZ, local_stamp, scope_value, usage_start
 from services.prompts import PromptConflictError
@@ -212,13 +212,19 @@ def layout():
             html.Div([button("← Back to investigation", "aim-back", disabled=True), html.Span(id="aim-refreshed")], className="aim-backbar"),
             dcc.Tabs(id="aim-tab", value="usage", className="aim-tabs", children=[
                 dcc.Tab(label=label, value=value, className="aim-tab", selected_className="aim-tab-selected")
-                for value, label in (("activities", "Configurar atividades"), ("usage", "Usage"), ("prompts", "Prompts"), ("chats", "Routine chats"), ("requests", "AI request log"))
+                for value, label in (
+                    ("usage", "AI Usage"),
+                    ("prompts", "Prompts"),
+                    ("requests", "AI Request Log"),
+                    ("activities", "Configurar Atividades"),
+                    ("chats", "Routine Chats"),
+                )
             ]),
             activity_maintenance_panel(),
             html.Section(id="aim-usage-panel", children=[
                 html.Div([
                     html.H2("Usage overview"),
-                    button("Inspect matching requests →", "aim-usage-inspect"),
+                    button("Inspect matching requests", "aim-usage-inspect"),
                 ], className="aim-usage-heading"),
                 html.Div(className="aim-panel aim-usage-filters", children=[
                     field("Reference date", dcc.DatePickerSingle(id="aim-usage-date", date=today.isoformat(), max_date_allowed=today,
@@ -233,29 +239,71 @@ def layout():
                     ], className="aim-period-field"),
                 ]),
                 dcc.Loading(html.Div(id="aim-usage-content"), type="circle", color="#b30e20"),
+                html.Section([
+                    html.Div([
+                        html.H3("Daily usage · YTD"),
+                        html.Span(id="aim-usage-calendar-range", className="aim-note"),
+                    ], className="aim-usage-section-heading"),
+                    dmc.ScrollArea(id="aim-usage-calendar", type="auto", offsetScrollbars="x", mt="sm"),
+                ], className="aim-panel aim-usage-calendar-panel"),
+                html.Section([
+                    html.Div([
+                        html.Div([
+                            html.H3("Reliability & speed"),
+                            html.Div(id="aim-reliability-health", className="aim-reliability-health", role="status"),
+                        ]),
+                        html.Div([
+                            html.Fieldset([
+                                html.Legend("Reliability and speed period", className="visually-hidden"),
+                                dcc.RadioItems(id="aim-reliability-period", value="MTD", inline=True, className="aim-period",
+                                               options=[{"label": value, "value": value} for value in ("DLY", "MTD", "YTD")]),
+                            ], className="aim-period-field"),
+                            html.Small(id="aim-reliability-range", className="aim-note"),
+                        ], className="aim-reliability-period"),
+                    ], className="aim-usage-section-heading"),
+                    dcc.Loading(html.Div(id="aim-reliability-content"), type="circle", color="#b30e20"),
+                ], className="aim-reliability"),
+                html.Div(id="aim-usage-tables"),
             ]),
             html.Section(id="aim-prompts-panel", style={"display": "none"}, children=[
                 html.Div(className="aim-prompt-layout", children=[
-                    html.Aside(className="aim-panel aim-catalog", children=[
-                        html.H2("Prompt catalog"), field("Routine / feature prompt", dcc.Dropdown(id="aim-prompt", options=[], clearable=False,
-                            placeholder="Choose a prompt", className="aim-select")),
-                        html.P("One active version per feature and prompt key. Model configuration is stored with each version.", className="aim-note"),
-                    ]),
-                    html.Div(className="aim-panel aim-editor", children=[
-                        html.Div(id="aim-prompt-heading"),
-                        html.Div(className="aim-two-columns", children=[
-                            field("Model", dcc.Input(id="aim-model", type="text", value="", className="aim-input", debounce=False)),
-                            field("Version history", dcc.Dropdown(id="aim-history", options=[], clearable=False, className="aim-select")),
+                    html.Aside(className="aim-panel aim-catalog", **{"aria-labelledby": "aim-prompt-catalog-title"}, children=[
+                        dcc.Store(id="aim-prompt-catalog"),
+                        html.H2("Available prompts", id="aim-prompt-catalog-title"),
+                        html.Label("Search prompts", htmlFor="aim-prompt-search", className="visually-hidden"),
+                        dcc.Input(id="aim-prompt-search", type="search", placeholder="Search prompts", className="aim-input"),
+                        html.Fieldset(className="aim-prompt-picker", children=[
+                            html.Legend("Choose a prompt", className="visually-hidden"),
+                            dcc.RadioItems(id="aim-prompt", options=[], className="aim-prompt-list",
+                                           inputClassName="aim-prompt-radio"),
+                            html.Div(id="aim-prompt-search-status", className="aim-note", role="status"),
                         ]),
-                        field("Instructions", dcc.Textarea(id="aim-instructions", value="", className="aim-textarea")),
-                        field("Version comment", dcc.Textarea(id="aim-comment", value="", className="aim-comment")),
-                        html.Div([html.Span(id="aim-dirty"), html.Div([button("Discard changes", "aim-discard"),
-                                  button("Review & activate", "aim-review", primary=True)], className="aim-actions")], className="aim-sectionbar"),
-                        html.P("Activation creates a new version for future calls. Previous versions remain available.", className="aim-note"),
-                        html.Div(id="aim-review-content"), button("Activate reviewed version", "aim-activate", primary=True, disabled=True),
-                        html.Div(id="aim-save-status", role="status"),
-                        html.H3("Selected historical version", className="aim-history-heading"),
-                        html.Div(id="aim-history-content"), button("Use selected version as a new draft", "aim-restore", disabled=True),
+                    ]),
+                    html.Section(className="aim-panel aim-editor", children=[
+                        html.Div(id="aim-prompt-heading"),
+                        html.Div(id="aim-prompt-workspace", hidden=True, children=[
+                            html.Details(id="aim-prompt-history", className="aim-prompt-history", children=[
+                                html.Summary("Version history"),
+                                html.Div(className="aim-prompt-history-body", children=[
+                                    field("Version", dcc.Dropdown(id="aim-history", options=[], clearable=False, className="aim-select")),
+                                    html.Div(id="aim-history-content"),
+                                    button("Use as draft", "aim-restore", disabled=True),
+                                ]),
+                            ]),
+                            field("Instructions", dcc.Textarea(id="aim-instructions", value="", className="aim-textarea")),
+                            html.Div(className="aim-prompt-settings", children=[
+                                field("Model", dcc.Input(id="aim-model", type="text", value="", className="aim-input", debounce=False)),
+                                field("Version comment", dcc.Textarea(id="aim-comment", value="", className="aim-comment")),
+                            ]),
+                            html.Div(className="aim-prompt-actions", children=[
+                                html.Span(id="aim-dirty", role="status"),
+                                button("Discard changes", "aim-discard"),
+                                button("Review changes", "aim-review", primary=True),
+                            ]),
+                            html.Div(id="aim-review-content"),
+                            button("Activate reviewed version", "aim-activate", primary=True, disabled=True),
+                            html.Div(id="aim-save-status", role="status"),
+                        ]),
                     ]),
                 ]),
             ]),
@@ -328,7 +376,7 @@ def layout():
     Output("aim-usage-workload", "options"), Output("aim-browse-workload", "options"),
     Output("aim-chat-status", "options"), Output("aim-request-status", "options"),
     Output("aim-browse-model", "options"), Output("aim-browse-version", "options"),
-    Output("aim-prompt", "options"), Output("aim-prompt", "value"), Output("aim-refreshed", "children"),
+    Output("aim-prompt-catalog", "data"), Output("aim-prompt", "value"), Output("aim-refreshed", "children"),
     Input("current-user", "data"), Input("aim-refresh", "n_clicks"), Input("aim-prompt-refresh", "data"),
     State("aim-prompt", "value"),
 )
@@ -340,23 +388,47 @@ def load_metadata(user, _refresh, _prompt_refresh, selected):
     try:
         data = engine.metadata()
         all_options = lambda label, values: [{"label": label, "value": ALL}, *values]
-        choices = [{"label": f"{p['FEATURE']} / {p['PROMPT_KEY']} · v{p['VERSION']}", "value": p["PROMPT_ID"]} for p in data["prompts"]]
-        active_ids = [option["value"] for option in choices]
+        prompts = [{key: prompt[key] for key in ("PROMPT_ID", "FEATURE", "PROMPT_KEY", "VERSION")} for prompt in data["prompts"]]
+        active_ids = [prompt["PROMPT_ID"] for prompt in prompts]
         selected_value = no_update
         if selected not in active_ids:
             previous = engine.prompt(selected) if selected else None
-            match = next((p for p in data["prompts"] if previous and p["FEATURE"] == previous["FEATURE"]
+            match = next((p for p in prompts if previous and p["FEATURE"] == previous["FEATURE"]
                           and p["PROMPT_KEY"] == previous["PROMPT_KEY"]), None)
             selected_value = match["PROMPT_ID"] if match else active_ids[0] if active_ids else None
         return ({}, {"display": "none"}, [], all_options("All users", data["users"]), all_options("All users", data["users"]),
                 all_options("All routines & features", data["workloads"]), all_options("All routines & features", data["workloads"]),
                 all_options("All statuses", [{"label": s, "value": s} for s in data["statuses"]["chats"]]),
                 all_options("All statuses", [{"label": s, "value": s} for s in data["statuses"]["requests"]]),
-                all_options("All models", data["models"]), all_options("All versions", data["versions"]), choices, selected_value,
+                all_options("All models", data["models"]), all_options("All versions", data["versions"]), prompts, selected_value,
                 "Updated " + engine.now().strftime("%d %b %Y · %H:%M:%S") + " · São Paulo")
     except Exception:
         logger.exception("Could not load AI Maintenance metadata")
         return ({}, {"display": "none"}, message("Unable to load AI Maintenance. Try Refresh.", error=True), *empty[3:])
+
+
+@callback(Output("aim-prompt", "options"), Output("aim-prompt-search-status", "children"),
+          Input("aim-prompt-catalog", "data"), Input("aim-prompt-search", "value"))
+def filter_prompt_catalog(prompts, search):
+    if not prompts:
+        return [], "" if prompts is None else "No available prompts."
+    terms = (search or "").casefold().replace("_", " ").split()
+    choices = []
+    for prompt in prompts:
+        key = prompt["PROMPT_KEY"]
+        feature = prompt["FEATURE"]
+        haystack = f"{feature} {key}".casefold().replace("_", " ")
+        if not all(term in haystack for term in terms):
+            continue
+        choices.append({
+            "value": prompt["PROMPT_ID"],
+            "label": html.Span([
+                html.Span(key, className="aim-prompt-name"),
+                html.Small(feature, className="aim-prompt-feature"),
+                html.Small(f"v{prompt['VERSION']}", className="aim-prompt-version"),
+            ], className="aim-prompt-choice"),
+        })
+    return choices, "" if choices else "No prompts match your search."
 
 
 @callback(
@@ -589,86 +661,209 @@ def usage_table(identity, rows, columns):
                                       "overlayNoRowsTemplate": "No records match these filters."}, style={"width": "100%"})
 
 
-@callback(Output("aim-usage-content", "children"), Input("current-user", "data"), Input("aim-usage-date", "date"),
+def usage_chart_options(chart_type, height, *, empty=None):
+    options = {
+        "chart": {"type": chart_type, "height": height, "backgroundColor": "transparent",
+                  "spacing": [8, 8, 8, 8], "style": {"fontFamily": "Arial, sans-serif", "color": "#334155"}},
+        "title": {"text": None},
+        "credits": {"enabled": False},
+        "legend": {"enabled": False},
+        "lang": {"thousandsSep": ","},
+        "series": [],
+    }
+    if empty:
+        options.update(
+            subtitle={"text": empty, "verticalAlign": "middle", "floating": True},
+            xAxis={"visible": False}, yAxis={"visible": False},
+        )
+    return options
+
+
+def usage_chart(chart_id, options):
+    return html.Div([
+        dcc.Store(id=f"{chart_id}-options", data=options),
+        html.Div(id=chart_id, style={"minHeight": f"{options['chart']['height']}px"}),
+    ])
+
+
+for chart_id in ("aim-token-flow", "aim-usage-by-person", "aim-model-timing", "aim-tokens-by-outcome"):
+    clientside_callback(
+        ClientsideFunction(namespace="highcharts", function_name="renderAIUsageChart"),
+        Output(chart_id, "children"), Input(f"{chart_id}-options", "data"), State(chart_id, "id"),
+    )
+
+
+def flow_chart_options(paths):
+    if not paths:
+        return usage_chart_options("sankey", 245, empty="No reported tokens in this period")
+    stages = ("asset", "activity", "user")
+    palette = {"asset": "#46768b", "activity": "#406c60", "user": "#8b4056"}
+    labels = {stage: sorted({row[stage] for row in paths}) for stage in stages}
+    nodes = [{"id": f"{stage}:{label}", "name": label, "color": palette[stage], "column": column}
+             for column, stage in enumerate(stages) for label in labels[stage]]
+    links = {}
+    for row in paths:
+        for left, right in zip(stages, stages[1:]):
+            key = (f"{left}:{row[left]}", f"{right}:{row[right]}")
+            links[key] = links.get(key, 0) + row["tokens"]
+    options = usage_chart_options("sankey", max(245, 24 * max(map(len, labels.values())) + 28))
+    options["series"] = [{
+        "type": "sankey", "nodes": nodes, "keys": ["from", "to", "weight"],
+        "data": [[source, target, weight] for (source, target), weight in links.items()],
+        "nodePadding": 15, "nodeWidth": 12, "linkOpacity": 0.27,
+        "dataLabels": {"style": {"color": "#334155", "textOutline": "2px #fff"}},
+        "tooltip": {
+            "nodeFormat": "<b>{point.name}</b><br/>{point.sum:,.0f} tokens",
+            "pointFormat": "{point.fromNode.name} → {point.toNode.name}<br/><b>{point.weight:,.0f} tokens</b>",
+        },
+    }]
+    return options
+
+
+def people_chart_options(rows):
+    tokens = {}
+    for row in rows:
+        label = row["USERNAME"] or "Unattributed"
+        if row["TOTAL_TOKENS"] is not None and row["TOTAL_TOKENS"] > 0:
+            tokens[label] = tokens.get(label, 0) + row["TOTAL_TOKENS"]
+    if not tokens:
+        return usage_chart_options("pie", 245, empty="No reported tokens in this period")
+    options = usage_chart_options("pie", 245)
+    options.update(
+        colors=["#2a7062", "#53859c", "#954e66", "#9b743e", "#677899", "#5d8060"],
+        legend={"enabled": True, "layout": "horizontal", "align": "center", "verticalAlign": "bottom"},
+        custom={"donutTotal": number(sum(tokens.values()))},
+        tooltip={"headerFormat": "", "pointFormat": "<b>{point.name}</b><br/>{point.y:,.0f} tokens · {point.percentage:.1f}%"},
+        series=[{"type": "pie", "innerSize": "71%", "showInLegend": True, "dataLabels": {"enabled": False},
+                 "data": [{"name": label, "y": value} for label, value in tokens.items()]}],
+    )
+    return options
+
+
+def usage_bar_options(categories, axis_title, height, *, empty):
+    options = usage_chart_options("bar", height, empty=empty if not categories else None)
+    if categories:
+        options.update(
+            xAxis={"categories": categories, "title": {"text": None}, "labels": {"style": {"color": "#334155"}}},
+            yAxis={"min": 0, "title": {"text": axis_title}, "gridLineColor": "#e7ecf2"},
+        )
+    return options
+
+
+def reliability_chart_options(data):
+    models = data["models"]
+    speed = usage_bar_options([row["model"] for row in models], "Elapsed seconds", max(218, 40 * len(models) + 65),
+                              empty="No completed calls with recorded timing")
+    if models:
+        speed.update(
+            legend={"enabled": True, "align": "left", "verticalAlign": "top"},
+            tooltip={"pointFormat": "{series.name}: <b>{point.y:.2f} seconds</b><br/>{point.custom.calls:,.0f} completed calls"},
+            plotOptions={"bar": {"dataLabels": {"enabled": True, "format": "{point.y:.2f}s"}}},
+            series=[{"type": "bar", "name": label, "color": color,
+                     "data": [{"y": row[key], "custom": {"calls": row["calls"]}} for row in models]}
+                    for key, label, color in (("median", "Median", "#46768b"), ("p95", "95th percentile", "#8b4056"))],
+        )
+    rows = [row for row in data["outcomes"] if row["calls"]]
+    labels = {"completed": "Completed", "failed": "Failed", "invalid_response": "Invalid response", "running": "Running"}
+    outcomes = usage_bar_options([labels[row["status"]] for row in rows], "Reported tokens", 218,
+                                 empty="No model calls in this period")
+    if rows:
+        outcomes["yAxis"]["allowDecimals"] = False
+        colors = {"completed": "#46768b", "failed": "#9d4660", "invalid_response": "#a06a3d", "running": "#8492a3"}
+        points = []
+        for row in rows:
+            point = {"y": row["tokens"], "color": colors[row["status"]],
+                     "custom": {"calls": row["calls"], "reported": row["reported"]}}
+            if row["tokens"] is None or row["tokens"] == 0:
+                point["dataLabels"] = {"enabled": True, "nullFormat": "Unreported", "format": "0"}
+            points.append(point)
+        coverage = "{point.custom.reported:,.0f} of {point.custom.calls:,.0f} calls reported usage"
+        outcomes.update(
+            tooltip={"pointFormat": "<b>{point.y:,.0f} tokens</b><br/>" + coverage,
+                     "nullFormat": "<b>Unreported</b><br/>" + coverage},
+            series=[{"type": "bar", "name": "Reported tokens", "nullInteraction": True, "data": points}],
+        )
+    return speed, outcomes
+
+
+@callback(Output("aim-usage-calendar", "children"), Output("aim-usage-calendar-range", "children"),
+          Input("current-user", "data"), Input("aim-usage-date", "date"), Input("aim-usage-user", "value"),
+          Input("aim-usage-workload", "value"), Input("aim-refresh", "n_clicks"))
+def load_usage_calendar(user, as_of, username, workload, _refresh):
+    engine = service()
+    if not engine.authorized(user):
+        return [], ""
+    try:
+        rows = {row["day"]: row for row in engine.usage_calendar(as_of, user=username, workload=workload)}
+        end = date.fromisoformat(as_of)
+        tokens = rows[as_of]["tokens"] if as_of in rows else 0
+        label = "Usage unreported" if tokens is None else f"{number(tokens)} tokens"
+        data = {day: row["tokens"] for day, row in rows.items() if row["tokens"] is not None}
+        heatmap = dmc.Heatmap(
+            id="aim-usage-heatmap", data=data, startDate=usage_start(as_of, "YTD").isoformat(), endDate=as_of,
+            domain=[0, max(1, max(data.values(), default=0))],
+            colors=["#ebeff3", "#cae5dd", "#83bcaa", "#478e79", "#225f50"],
+            rectSize=13, gap=3, splitMonths=True, withOutsideDates=False, withMonthLabels=True,
+            withWeekdayLabels=True, withTooltip=True, getTooltipLabel={"function": "aiUsageDayTooltip", "options": rows},
+            **{"aria-label": "Year-to-date reported tokens per day"},
+        )
+        return heatmap, f"Through {end:%d %b %Y} · {label} that day · São Paulo"
+    except (ValueError, TypeError):
+        return message("Choose a valid reference date and filters.", error=True), ""
+    except Exception:
+        logger.exception("Could not load the AI usage calendar")
+        return message("Unable to load the usage calendar. Try Refresh.", error=True), ""
+
+
+@callback(Output("aim-reliability-health", "children"), Output("aim-reliability-range", "children"),
+          Output("aim-reliability-content", "children"), Input("current-user", "data"),
+          Input("aim-usage-date", "date"), Input("aim-usage-user", "value"), Input("aim-usage-workload", "value"),
+          Input("aim-reliability-period", "value"), Input("aim-refresh", "n_clicks"))
+def load_reliability(user, as_of, username, workload, period, _refresh):
+    engine = service()
+    if not engine.authorized(user):
+        return [], "", []
+    try:
+        data = engine.usage_reliability(as_of, user=username, workload=workload, period=period)
+        start, end = date.fromisoformat(data["start"]), date.fromisoformat(data["end"])
+        days = f"{end:%d %b %Y}" if start == end else f"{start:%d %b} – {end:%d %b %Y}"
+        count = data["calls"]
+        health = [html.Span([
+            f"{label} ", html.Strong(f"{number(value)} / {number(count)} · {value / count:.1%}" if count else "—"),
+        ]) for label, value in (("Failed or invalid", data["errors"]), ("Usage reported", data["reported"]))]
+        speed, outcomes = reliability_chart_options(data)
+        charts = html.Div([
+            html.Section([html.H4("Processing time by model"),
+                          html.P("Median and 95th percentile · completed calls", className="aim-note"),
+                          usage_chart("aim-model-timing", speed)], className="aim-panel aim-usage-plot"),
+            html.Section([html.H4("Reported tokens by outcome"), usage_chart("aim-tokens-by-outcome", outcomes)],
+                         className="aim-panel aim-usage-plot"),
+        ], className="aim-reliability-charts")
+        return health, days, charts
+    except (ValueError, TypeError):
+        return [], "", message("Choose a valid reference date and timeframe.", error=True)
+    except Exception:
+        logger.exception("Could not load AI reliability and speed")
+        return [], "", message("Unable to load reliability and speed. Try Refresh.", error=True)
+
+
+@callback(Output("aim-usage-content", "children"), Output("aim-usage-tables", "children"),
+          Input("current-user", "data"), Input("aim-usage-date", "date"),
           Input("aim-usage-user", "value"), Input("aim-usage-workload", "value"), Input("aim-period", "value"),
           Input("aim-refresh", "n_clicks"))
 def load_usage(user, as_of, username, workload, period, _refresh):
     engine = service()
     if not engine.authorized(user):
-        return []
+        return [], []
     try:
         snapshot = engine.usage(as_of, user=username, workload=workload, period=period)
-        daily = period == "DLY"
-        yearly = period == "YTD"
-        ref_date = date.fromisoformat(as_of)
-        start_date = usage_start(as_of, period)
-        day_label = ref_date.strftime("%d %b %Y")
-        month_label = f"{ref_date.strftime('01 %b')} – {day_label}" if ref_date.day != 1 else day_label
-        year_label = f"01 Jan – {day_label}" if start_date != ref_date else day_label
-        chart_period, chart_dates = {
-            "DLY": ("Hourly", day_label), "MTD": ("Daily", month_label), "YTD": ("Weekly", year_label),
-        }[period]
-        metric_periods = (
-            (("yearly", "Year-to-date tokens", year_label, "YTD"),) if yearly else
-            (("daily", "Daily tokens", day_label, "DLY"), ("monthly", "Month-to-date tokens", month_label, "MTD"))
-        )
-        metrics = []
-        for key, label, detail, metric_period in metric_periods:
-            total = snapshot[key]
-            selected = metric_period == period
-            metrics.append(html.Div([
-                html.Div([
-                    html.H3(label, className="aim-metric-label"),
-                    html.Span("Selected period", className="aim-metric-badge") if selected else None,
-                ], className="aim-metric-heading"),
-                html.Strong(number(total["TOTAL_TOKENS"])),
-                html.Small(f"{detail} · {number(total['REQUESTS'])} model calls"),
-            ], className="aim-metric" + (" aim-metric-selected" if selected else "")))
         chosen = snapshot["selected"]
-        metrics.append(html.Div([
-            html.H3("Token mix", className="aim-metric-label"),
-            html.Div([
-                html.Div([html.Small("Input", className="aim-token-input"), html.Strong(number(chosen["INPUT_TOKENS"]))]),
-                html.Div([html.Small("Output", className="aim-token-output"), html.Strong(number(chosen["OUTPUT_TOKENS"]))]),
-            ], className="aim-mix"),
-        ], className="aim-metric"))
-        trend = snapshot["trend"]
-        figure = go.Figure()
-        hover_date = "%{x}" if daily else "%{x|%d %b %Y}"
-        bar_options = {}
-        if yearly:
-            weeks = [date.fromisoformat(row["BUCKET"]) for row in trend]
-            hover_date = "%{customdata}"
-            bar_options = {
-                "customdata": [
-                    f"{max(week, start_date):%d %b} – {min(week + timedelta(days=6), ref_date):%d %b %Y}"
-                    for week in weeks
-                ],
-                "width": timedelta(days=5).total_seconds() * 1000,
-            }
-        for name, field_name, color in (("Input", "INPUT_TOKENS", "#506b87"), ("Output", "OUTPUT_TOKENS", "#b52742")):
-            figure.add_bar(name=name, x=[r["BUCKET"] for r in trend], y=[r[field_name] for r in trend], marker_color=color,
-                           hovertemplate=hover_date + "<br>" + name + ": %{y:,} tokens<extra></extra>", **bar_options)
-        figure.update_layout(barmode="stack", height=280, margin=dict(l=10, r=12, t=38, b=12),
-            paper_bgcolor="#fff", plot_bgcolor="#fff", font=dict(family="Arial, sans-serif", size=11, color="#4a5869"),
-            legend=dict(orientation="h", x=0, y=1, yanchor="bottom", traceorder="normal"),
-            xaxis=dict(automargin=True, nticks=8, showgrid=False, tickformat=None if daily else "%d %b"),
-            yaxis=dict(automargin=True, rangemode="tozero", gridcolor="#e7ecf2", zerolinecolor="#d6dfe8",
-                       tickformat="~s", nticks=6))
-        if yearly:
-            first_week = start_date - timedelta(days=start_date.weekday())
-            last_week = ref_date - timedelta(days=ref_date.weekday())
-            ticks = [start_date.replace(month=month).isoformat() for month in range(1, ref_date.month + 1, 2)]
-            figure.update_xaxes(type="date", range=[(first_week - timedelta(days=3)).isoformat(),
-                                                   (last_week + timedelta(days=4)).isoformat()],
-                               tickmode="array", tickvals=ticks, ticktext=[
-                                   date.fromisoformat(tick).strftime("%b") for tick in ticks
-                               ])
-        elif not daily and len(trend) == 1:
-            figure.update_xaxes(tickmode="array", tickvals=[trend[0]["BUCKET"]])
-        if not any(row[field] is not None for row in trend for field in ("INPUT_TOKENS", "OUTPUT_TOKENS")):
-            figure.add_annotation(text="No input or output tokens reported" if trend else "No AI usage in this period",
-                                  x=.5, y=.5, xref="paper", yref="paper", showarrow=False)
+        interactions = [row["INTERACTIONS"] for row in snapshot["user_routines"] if row["INTERACTIONS"] is not None]
+        metrics = [
+            ("Reported tokens", chosen["TOTAL_TOKENS"]),
+            ("Routine interactions", sum(interactions) if interactions else None),
+            ("Model calls", chosen["REQUESTS"]),
+        ]
         numeric_columns = [{"headerName": label, "field": name, "type": "numericColumn", "valueFormatter":
                             {"function": "params.value == null ? '—' : params.value.toLocaleString('en-US')"}}
                            for name, label in (("REQUESTS", "Calls"), ("INPUT_TOKENS", "Input"), ("OUTPUT_TOKENS", "Output"), ("TOTAL_TOKENS", "Total"))]
@@ -677,40 +872,51 @@ def load_usage(user, as_of, username, workload, period, _refresh):
         routine_column = {"field": "ROUTINE_NAME", "headerName": "Routine / feature", "flex": 1.8, "tooltipField": "ROUTINE_NAME"}
         interaction_column = {"field": "INTERACTIONS", "headerName": "Interactions", "type": "numericColumn", "valueFormatter":
                               {"function": "params.value == null ? '—' : params.value.toLocaleString('en-US')"}}
-        return [html.Div(metrics, className="aim-metrics aim-metrics-yearly" if yearly else "aim-metrics"),
+        overview = html.Dl([
+            html.Div([html.Dt(label), html.Dd(number(value))])
+            for label, value in metrics
+        ], className="aim-usage-totals")
+        charts = html.Div([
             html.Section([
-                html.H3("Token consumption"),
-                html.P(f"{chart_period} reported tokens · {chart_dates} · São Paulo",
-                       className="aim-note"),
-                dcc.Graph(figure=figure, config={"displayModeBar": False, "responsive": True}),
-                html.P(f"{chosen['MISSING_USAGE']} calls without reported usage · {chosen['HISTORICAL_RECORDS']} historical aggregates. "
-                       "A dash indicates unreported usage. Historical totals only contribute to token counts.",
-                       className="aim-usage-data-note"),
-            ], className="aim-panel aim-chart-panel"),
+                html.Div([html.H3("Token flow"), html.Span("Width = reported tokens", className="aim-note")],
+                         className="aim-usage-section-heading"),
+                html.Div([html.Span("Asset class"), html.Span("Activity"), html.Span("User")],
+                         className="aim-flow-stages", **{"aria-hidden": "true"}),
+                usage_chart("aim-token-flow", flow_chart_options(snapshot["flow"])),
+            ], className="aim-panel aim-usage-plot"),
+            html.Section([
+                html.H3("Usage by person"),
+                usage_chart("aim-usage-by-person", people_chart_options(snapshot["users"])),
+            ], className="aim-panel aim-usage-plot"),
+        ], className="aim-usage-charts")
+        details = html.Details([
+            html.Summary("Exact values by user, routine and model"),
             html.Div(className="aim-breakdowns", children=[
-                html.H3("Usage breakdown", className="aim-breakdowns-heading"),
-                html.Section([html.H4("By user"), html.P("Select a row to filter usage.", className="aim-note"), usage_table("aim-usage-users-grid", snapshot["users"],
+                html.Section([html.H4("By user"), usage_table("aim-usage-users-grid", snapshot["users"],
                     [user_column, *numeric_columns])], className="aim-panel"),
-                html.Section([html.H4("By routine / feature"), html.P("Select a row to filter usage.", className="aim-note"), usage_table("aim-usage-workloads-grid", snapshot["workloads"],
+                html.Section([html.H4("By routine / feature"), usage_table("aim-usage-workloads-grid", snapshot["workloads"],
                     [routine_column, *numeric_columns])], className="aim-panel"),
-                html.Section([html.H4("By model"), html.P("Reported model for each request; historical model provenance stays unknown.", className="aim-note"),
-                    usage_table("aim-usage-models-grid", snapshot["models"], [
-                        {"field": "MODEL", "headerName": "Model", "flex": 1.8, "tooltipField": "MODEL", "valueFormatter":
-                         {"function": "params.value == null ? 'Unknown model' : params.value"}}, *numeric_columns])],
+                html.Section([html.H4("By model"), usage_table("aim-usage-models-grid", snapshot["models"], [
+                    {"field": "MODEL", "headerName": "Model", "flex": 1.8, "valueFormatter":
+                     {"function": "params.value == null ? 'Unknown model' : params.value"}}, *numeric_columns])],
                     className="aim-panel aim-breakdown-wide"),
-                html.Section([html.H4("By user × routine / feature"), html.P("Select a row to filter by both user and routine.", className="aim-note"),
-                    usage_table("aim-usage-user-routines-grid", snapshot["user_routines"], [
-                        user_column, routine_column, *numeric_columns[1:], interaction_column]),
-                    html.P("Interactions count routine chat messages by operational date, including chats with no AI call. "
-                           "Tokens use request start times. Interactions are available for UGM routines only.", className="aim-note")],
+                html.Section([html.H4("By user × routine / feature"), usage_table("aim-usage-user-routines-grid",
+                    snapshot["user_routines"], [user_column, routine_column, *numeric_columns[1:], interaction_column])],
                     className="aim-panel aim-breakdown-wide"),
             ]),
-        ]
+        ], className="aim-usage-details")
+        coverage = html.P(
+            f"{number(chosen['MISSING_USAGE'])} calls with unreported usage · "
+            f"{number(chosen['HISTORICAL_RECORDS'])} historical aggregates. "
+            "Interactions count routine chat exchanges. Tokens use request start dates.",
+            className="aim-note",
+        )
+        return [overview, charts], [details, coverage]
     except (ValueError, TypeError):
-        return message("Choose a valid reference date and filters.", error=True)
+        return message("Choose a valid reference date and filters.", error=True), []
     except Exception:
         logger.exception("Could not load AI usage")
-        return message("Unable to load AI usage. Try Refresh.", error=True)
+        return message("Unable to load AI usage. Try Refresh.", error=True), []
 
 
 @callback(Output("aim-usage-user", "value"), Output("aim-usage-workload", "value"),
@@ -987,11 +1193,12 @@ def export_records(_click, tab, filters, user, chat_request, ai_request):
 
 @callback(Output("aim-active-prompt", "data"), Output("aim-model", "value"), Output("aim-instructions", "value"),
           Output("aim-comment", "value"), Output("aim-history", "options"), Output("aim-history", "value"),
-          Output("aim-prompt-heading", "children"), Input("aim-prompt", "value"), Input("aim-discard", "n_clicks"),
+          Output("aim-prompt-heading", "children"), Output("aim-prompt-workspace", "hidden"),
+          Output("aim-prompt-history", "open"), Input("aim-prompt", "value"), Input("aim-discard", "n_clicks"),
           Input("aim-history-target", "data"), Input("current-user", "data"))
 def load_prompt(prompt_id, _discard, target, user):
     engine = service()
-    empty = (None, "", "", "", [], None, html.P("Choose a prompt from the catalog.", className="aim-note"))
+    empty = (None, "", "", "", [], None, html.P("Select a prompt to edit.", className="aim-note"), True, False)
     if not engine.authorized(user) or prompt_id is None:
         return empty
     try:
@@ -1001,14 +1208,21 @@ def load_prompt(prompt_id, _discard, target, user):
         active = next((p for p in history if p["FL_ACTIVE"]), history[0])
         options = [{"label": f"v{p['VERSION']} · {'Active' if p['FL_ACTIVE'] else 'Previous'} · {p['DT_CREATED'][:10]}", "value": p["PROMPT_ID"]} for p in history]
         selected = target if target in [p["PROMPT_ID"] for p in history] else active["PROMPT_ID"]
-        heading = [html.Div([html.H2(active["PROMPT_KEY"]), html.Span(f"Active · v{active['VERSION']}", className="aim-active-badge")], className="aim-sectionbar"),
-                   html.P(active["FEATURE"] + " / " + active["PROMPT_KEY"], className="aim-note"),
-                   html.P("Activated " + (local_stamp(active["DT_CREATED"]) or active["DT_CREATED"]) + " · by " +
-                          (active.get("CREATED_BY") or "Not recorded"), className="aim-note")]
-        return active, active["MODEL"] or "", active["INSTRUCTIONS"], active.get("COMMENT") or "", options, selected, heading
+        created = local_stamp(active["DT_CREATED"]) or active["DT_CREATED"]
+        creator = active.get("CREATED_BY")
+        heading = html.Header([
+            html.Div([
+                html.Div(active["FEATURE"], className="aim-prompt-feature"),
+                html.H2(active["PROMPT_KEY"]),
+                html.P(f"Activated {created}" + (f" · {creator}" if creator else ""), className="aim-note"),
+            ], className="aim-prompt-title"),
+            html.Span(f"Active · v{active['VERSION']}", className="aim-active-badge"),
+        ], className="aim-prompt-header")
+        return (active, active["MODEL"] or "", active["INSTRUCTIONS"], active.get("COMMENT") or "", options, selected,
+                heading, False, True if selected == target else no_update)
     except Exception:
         logger.exception("Could not load a maintained prompt")
-        return (*empty[:6], message("Unable to load this prompt. Try Refresh.", error=True))
+        return (*empty[:6], message("Unable to load this prompt. Try Refresh.", error=True), True, False)
 
 
 @callback(Output("aim-history-content", "children"), Output("aim-restore", "disabled"),

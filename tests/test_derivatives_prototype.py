@@ -88,6 +88,20 @@ class DerivativeUITests(unittest.TestCase):
                 self.assertEqual(len(found),len(set(found)))
         self.assertEqual(self.client.get("/_dash-layout").status_code,200)
 
+    def test_creation_layout_places_operational_controls_next_to_submit(self):
+        footer = next(item for item in self.page.layout._traverse()
+                      if getattr(item, "className", None) == "dp-footer")
+        self.assertEqual([control.children[1].id["field"] for control in footer.children[0].children],
+                         ["quote_deadline", "priority"])
+        self.assertEqual(footer.children[-1].id, "dp-create")
+        builder = self.page.strategy_builder({**blank(), "reference": 1234.56})
+        general = next(item for item in builder if getattr(item, "className", None) == "dp-general")
+        pair = next(item for item in general.children if item.className == "dp-size-maturity")
+        self.assertEqual([control.children[1].id["field"] for control in pair.children],
+                         ["size", "general_maturity"])
+        reference = next(item.children[1] for item in general.children if item.className == "dp-field dp-reference-field")
+        self.assertEqual((reference.value, reference.thousandSeparator), (1234.56, ","))
+
     def test_active_closed_filters_and_variable_makers(self):
         for status,count in (("active",6),("closed",2)):
             rows,columns=self.page.show_grid(saved_rfq_fixtures(),status=="active",["XP"],{"role":"trader"})
@@ -118,7 +132,7 @@ class DerivativeUITests(unittest.TestCase):
             self.assertIn("Preparing the message", read_phase())
             return "PETR4 · Please quote."
 
-        def save(*_):
+        def save(*_, deadline=None, priority="Normal"):
             self.assertIn("Writing the strategy", read_phase())
             return 42
 
@@ -277,19 +291,26 @@ class DerivativeUITests(unittest.TestCase):
 
     def test_compact_columns_and_numeric_quote_payloads(self):
         columns=self.page.grid_columns(["XP","BTG"])
+        self.assertEqual([c["field"] for group in columns for c in group["children"] if c["sortable"]], ["priority"])
+        self.assertTrue(all(not c["filter"] for group in columns for c in group["children"]))
+        self.assertTrue(all(c["resizable"] is False for group in columns for c in group["children"]))
+        self.assertTrue(columns[0]["children"][1]["editable"])
+        self.assertFalse(self.page.grid_columns([], archived=True)[0]["children"][1]["editable"])
         self.assertEqual([c["field"] for c in columns[1]["children"]],["mm_XP","mm_BTG"])
         self.assertFalse(any("children" in c for c in columns[1]["children"]))
         self.assertTrue(all(c["flex"] == 1 and "width" not in c for c in columns[1]["children"]))
         self.assertTrue(all(c["flex"] == 0 for c in columns[0]["children"]))
         self.assertEqual([c["field"] for c in columns[0]["children"]],
-                         ["rfq_id","requester","time","underlying","strategy","size_value","expiry","quote_label","execution_status"])
+                         ["display_id","priority","time","requester","underlying","strategy","size_value","expiry","quote_label","deadline","execution_status"])
         self.assertEqual([c["headerName"] for c in columns[0]["children"]],
-                         ["ID","Requester","Time","Underlying","Strategy","Size","Maturity","Quote","Actions"])
+                         ["ID","","Time","Requester","Underlying","Strategy","Size","Maturity","Quote","Timer","Actions"])
         self.assertEqual(columns[0]["children"][-1]["cellRenderer"], "DerivativeRowActions")
         trade_id=columns[0]["children"][0]
+        self.assertEqual(trade_id["width"],68)
         self.assertFalse(trade_id["hide"])
         self.assertEqual(trade_id["pinned"],"left")
         self.assertEqual(trade_id["colId"],"derivatives_trade_id")
+        self.assertEqual(trade_id["tooltipField"],"display_id")
         rows=self.page.grid_rows(saved_rfq_fixtures())
         self.assertNotIn("UGM_Ask",rows[0])
         self.assertIsInstance(rows[0]["mm_XP"]["value"],(int,float))

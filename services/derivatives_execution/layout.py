@@ -20,7 +20,7 @@ TITLES = tuple(f"{name} — {role}" for name, role in zip(STEP_NAMES, STEP_ROLES
 SUBTITLES = ("Define allocation sizes and delta execution instructions.", "Register the executed delta quantity and average price for each account.",
              "Review and confirm the final nominal terms of each allocation.", "Define the final client premium for the entire strategy.",
              "Consolidated execution results and confirmed final terms.")
-ACTIONS = ("Confirm Instructions →", "Confirm Delta →", "Confirm Structure →", "Confirm Cross ✓")
+ACTIONS = ("Confirm Instructions →", "Confirm Delta →", "Send to APS for Cross →", "Confirm Cross ✓")
 HIDDEN = {"display": "none"}
 
 
@@ -88,6 +88,8 @@ def layout():
                 dag.AgGrid(id="ex-grid", className="ag-theme-alpine ex-grid", getRowId="params.data.id",
                            defaultColDef={"resizable": False, "sortable": False, "filter": False,
                                           "suppressMovable": True, "suppressHeaderMenuButton": True},
+                           eventListeners={"cellEditingStarted": ["setEventData(executionActiveEditor(params))"],
+                                           "cellEditingStopped": ["setEventData(null)"]},
                            style={"height": "clamp(248px, 34vh, 420px)", "width": "100%"}),
                 html.Div([
                     html.Span(id="ex-empty-icon", **{"aria-hidden": "true"}),
@@ -299,7 +301,8 @@ def original_card(data):
 
 def history_values(values):
     labels = {
-        "size": ("Size", 0), "requested": ("Delta requested", 0), "executed": ("Delta executed", 0),
+        "size": ("Requested size", 0), "requested": ("Trade delta", 0), "executed": ("Delta executed", 0),
+        "executed_size": ("Executed size", 0),
         "limit": ("Limit", 4), "average": ("Delta Avg. Price", 4),
         "unit_revenue": ("Unit revenue", 4), "revenue": ("Revenue R$", 2),
     }
@@ -312,6 +315,8 @@ def history_values(values):
             parts.append(f"{label} {display_number(value, precision)}")
         elif key == "delta_type":
             parts.append(f"Method {ACCOUNT_TYPE_LABELS.get(value, value)}")
+        elif key == "cross_delta_with_mm":
+            parts.append("Cross delta with market maker " + ("Yes" if value else "No"))
         elif key.startswith("leg_"):
             _, index, field = key.split("_")
             parts.append(f"L{int(index) + 1} {FIELD_LABELS[field].lower()} {display_number(value)}")
@@ -397,10 +402,11 @@ def final_detail(data, row):
     rows = []
     for i, leg in enumerate(legs):
         barrier = final.get(f"leg_{i}_level")
-        values = [leg["direction"], leg["option"], display_number(leg["ratio"]).rstrip("0").rstrip(".") + "%",
-                  display_number(final[f"leg_{i}_strike"]), f"{leg['barrier']} {display_number(barrier)}" if barrier is not None else "—", leg["observation"] or "—"]
+        values = [leg["direction"], leg["option"], display_number(leg["ratio"], 2).rstrip("0").rstrip(".") + "%",
+                  display_number(final[f"leg_{i}_strike"], 2),
+                  f"{leg['barrier']} {display_number(barrier, 2)}" if barrier is not None else "—", leg["observation"] or "—"]
         if "Rebate R$" in headings:
-            values.append(display_number(final.get(f"leg_{i}_rebate")))
+            values.append(display_number(final.get(f"leg_{i}_rebate"), 2))
         if not same_expiry:
             values.append(leg["maturity"])
         if not same_exercise:
@@ -421,7 +427,8 @@ def final_detail(data, row):
     shared_note = f"Linked {shared[0].split('_')[-1]} · legs " + ", ".join(map(str, shared_legs)) if len(shared) > 1 else None
     if shared_note:
         common.append(shared_note)
-    draft.update(id=data["rfq_id"], reference=row["average"], size=row["size"], size_unit="Shares", unit="Nominal",
+    draft.update(id=data["original"].get("display_id", data["rfq_id"]), reference=row["average"],
+                 size=row["executed_size"], size_unit="Shares", unit="Nominal",
                  executionTerms={"allocation": row["account"], "executed": row["executed"],
                                  "cross": row.get("cross") if row["state"] == STATES[-1] else None,
                                  "crossSide": row.get("cross_side") if row["state"] == STATES[-1] else None,
@@ -433,10 +440,11 @@ def final_detail(data, row):
     return html.Div([
         html.P(f"Account {row['account']}", className="ex-detail-account"),
         html.Dl([
-            named_value("Size", display_number(row["size"], 0)),
+            named_value("Requested Size", display_number(row["size"], 0)),
+            named_value("Executed Size", display_number(row["executed_size"], 0)),
             named_value("Delta Executed", display_number(row["executed"], 0)),
-            named_value("Delta Avg. Price", display_number(row["average"], 4)),
-            named_value("Client Premium", premium(row.get("cross"), row.get("cross_side")) if row["state"] == STATES[-1] else "—"),
+            named_value("Delta Avg. Price", display_number(row["average"], 2)),
+            named_value("Client Premium", premium(row.get("cross"), row.get("cross_side"), 2) if row["state"] == STATES[-1] else "—"),
         ], className="ex-detail-metadata"),
         html.P(" · ".join(filter(None, common)), className="ex-muted"),
         html.Div(html.Table([html.Thead(html.Tr([html.Th(heading) for heading in headings])),
