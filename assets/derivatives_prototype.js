@@ -166,15 +166,26 @@
             delta ? h('small', {}, delta) : null);
     };
     var solveFields={Strike:'strike','Barrier Level':'level',Rebate:'rebate'};
-    function solveChoices(leg){return ['Strike',...(leg.barrier==='None'?[]:['Barrier Level','Rebate'])];}
     function solveLegs(data){return data.legs.filter(l=>l.solve!=='None');}
+    function solveChoices(data, leg){
+        const choices = ['Strike', ...(['KI','KO'].includes(leg.barrier) ? ['Barrier Level','Rebate'] : [])];
+        const other = solveLegs(data).find(l => l.id !== leg.id);
+        return other ? choices.filter(choice => (choice === 'Rebate') === (other.solve === 'Rebate')) : choices;
+    }
     function setLegSolve(data,leg,value){
-        var linked=solveLegs(data).filter(l=>l.id!==leg.id);
-        if(value!=='None' && (!solveChoices(leg).includes(value)||linked.some(l=>l.solve!==value)))return;
+        if(value!=='None' && !solveChoices(data,leg).includes(value))return;
+        const previous = leg.solve;
+        const wasActive = solveLegs(data).length > 0;
+        if(value!=='None'){
+            if(previous!=='None' && leg.solveOriginalValue != null)leg[solveFields[previous]]=leg.solveOriginalValue;
+            leg.solveOriginalValue=leg[solveFields[value]];
+            leg[solveFields[value]]=null;
+        }else{
+            delete leg.solveOriginalValue;
+        }
         leg.solve=value;
         leg.solve_group=value==='None'?null:1;
-        if(value!=='None')leg[solveFields[value]]=null;
-        if(!linked.length){data.premium=null;data.zero=false;data.side=value==='None'?null:'';}
+        if(!wasActive || !solveLegs(data).length){data.premium=null;data.zero=false;data.side=value==='None'?null:'';}
     }
     var dc=window.dash_clientside=window.dash_clientside||{};
     dc.derivativeRfq={
@@ -199,7 +210,7 @@
             var enums={direction:['Buy','Sell'],option:['Put','Call'],barrier:['None','KI','KO'],
                 solve:['None','Strike','Barrier Level','Rebate'],underlying_position:['','BUY','SELL','OWN'],
                 unit:['Percentage','Nominal'],size_unit:['Shares','Financial'],borrow:['N/A','Market','Subsidized'],
-                side:['','Bid','Ask'],exercise_style:['American','European'],observation:['Discrete — Close','Continuous','European'],
+                side:['','Bid','Ask'],exercise_style:['American','European'],observation:['Discrete','Continuous','European'],
                 priority:['Normal','High','Urgent']};
             var numbers=['reference','size','rate','strike','level','rebate','premium','ratio'];
             (changes||[]).forEach(function(change){
@@ -220,7 +231,14 @@
                     if(typeof value!=='boolean')return;
                     if(name!=='underlying_enabled'){
                         if(value===(target[name]!=='None'))return;
-                        value=value?(name==='barrier'?'KI':(solveLegs(d)[0]?.solve||'Strike')):'None';
+                        if(value && name==='solve'){
+                            const choices = solveChoices(d,target);
+                            const shared = solveLegs(d)[0]?.solve;
+                            value = choices.includes(shared) ? shared : choices[0];
+                            if(!value)return;
+                        }else{
+                            value=value?'KI':'None';
+                        }
                     }
                 }
                 if(name==='barrier' && id.type==='dp-field' && target.barrier==='None')return;
@@ -234,7 +252,10 @@
                 if(target===d){
                     if (['borrow', 'rate'].includes(name) && !canEditBorrow(d)) return;
                     if(name==='unit'){
-                        d.legs.forEach(l=>['strike','level','rebate'].forEach(k=>{if(l[k]!==0)l[k]=null;}));
+                        d.legs.forEach(l=>{
+                            ['strike','level','rebate'].forEach(k=>{if(l[k]!==0)l[k]=null;});
+                            if(l.solveOriginalValue!==0)delete l.solveOriginalValue;
+                        });
                         if(d.premium!==0)d.premium=null;
                     }
                     if(name==='borrow')d.rate=value==='Subsidized'?0.10:d.rate;
@@ -341,18 +362,20 @@
                 reveal({type:'dp-barrier-row',leg:l.id},l.barrier!=='None');
                 set({type:'dp-barrier-label',leg:l.id},{children:l.barrier==='KI'?'Knock-in configuration':'Knock-out configuration'});
                 reveal({type:'dp-target-row',leg:l.id},l.solve!=='None');
-                var linking=!!selected&&l.solve==='None',choices=solveChoices(l);
-                var solveDisabled=ro||(linking&&!choices.includes(selected.solve));
+                var linking=!!selected&&l.solve==='None',choices=solveChoices(d,l);
+                var solveDisabled=ro||!choices.length;
                 set({type:'dp-shared-solve',leg:l.id},{hidden:!shared||l.solve==='None'});
                 set({type:'dp-leg-toggle',leg:l.id,field:'barrier'},{checked:l.barrier!=='None',disabled:ro});
                 set({type:'dp-leg-toggle',leg:l.id,field:'solve'},{checked:l.solve!=='None',disabled:solveDisabled,label:linking?'Link to existing solve':'Solve'});
                 syncValue({type:'dp-field',leg:l.id,field:'barrier'},l.barrier==='None'?'KI':l.barrier);
-                syncValue({type:'dp-field',leg:l.id,field:'solve'},l.solve==='None'?null:l.solve,{data:choices,disabled:ro||shared});
+                syncValue({type:'dp-field',leg:l.id,field:'solve'},l.solve==='None'?null:l.solve,{data:choices,disabled:ro||choices.length<2});
                 ['strike','level','rebate'].forEach(function(name){
                     var solved={strike:'Strike',level:'Barrier Level',rebate:'Rebate'}[name]===l.solve;
+                    var field={type:'dp-field',leg:l.id,field:name};
                     var props={disabled:solved,readOnly:ro,placeholder:solved?'SOLVE':'—'};
                     if(solved || (name!=='strike' && l.barrier==='None'))props.value='';
-                    set({type:'dp-field',leg:l.id,field:name},props);
+                    else if(prior[keyFor(field)]?.disabled === 'true')props.value=l[name]??'';
+                    set(field,props);
                     set({type:'dp-number-wrap',leg:l.id,field:name},{className:'dp-field '+(solved?'dp-solve-field':'')});
                 });
             });
@@ -379,6 +402,7 @@
             }
             lines.push('Quote unit: '+data.unit);
             var active=solveLegs(data),solve=active[0],shared=active.length>1,unknown=shared?'SOLVE X':'SOLVE';
+            var mixed=new Set(active.map(l=>l.solve)).size>1;
             (data.legs||[]).forEach(function(l,i){
                 lines.push('', 'Leg '+(i+1)+': '+l.direction+' '+l.option+
                     ' | Exercise: '+(l.exercise_style||'European')+
@@ -389,7 +413,12 @@
                     if(l.rebate!=null||l.solve==='Rebate')lines.push('Rebate: '+(l.solve==='Rebate'?unknown:price(l.rebate,data.unit)));
                 }
             });
-            if(shared)lines.push('', 'Shared '+solve.solve+' Solve X: Legs '+data.legs.map((l,i)=>l.solve!=='None'?i+1:null).filter(Boolean).join(', '));
+            if(mixed){
+                const members=data.legs.flatMap((l,i)=>l.solve!=='None' ? ['Leg '+(i+1)+' '+l.solve] : []);
+                lines.push('', 'Shared Solve X: '+members.join(', '));
+            }else if(shared){
+                lines.push('', 'Shared '+solve.solve+' Solve X: Legs '+data.legs.map((l,i)=>l.solve!=='None'?i+1:null).filter(Boolean).join(', '));
+            }
             if(solve)lines.push('', 'Target Structure Premium: '+(data.zero?'Zero Cost':format(data.premium,data.unit))+(data.zero?'':' · '+(data.side||'Side not selected')));
             if(execution){
                 lines.push('', 'Account: '+execution.allocation, 'Executed delta: '+execution.executed);
@@ -397,7 +426,7 @@
                 if(execution.cross!=null)lines.push('Client premium: '+price(execution.cross,'Nominal')+(execution.crossSide?' '+execution.crossSide:''));
                 return lines.join('\n');
             }
-            lines.push('', 'Please quote '+(data.side||'Bid/Ask')+' '+(shared?'shared '+solve.solve+' X':solve?solve.option+' '+solve.solve:'Structure Premium')+' ('+data.unit+') + optional Delta.');
+            lines.push('', 'Please quote '+(data.side||'Bid/Ask')+' '+(mixed?'shared value X':shared?'shared '+solve.solve+' X':solve?solve.option+' '+solve.solve:'Structure Premium')+' ('+data.unit+') + optional Delta.');
             return lines.join('\n');
         },
         copy:async function(text){

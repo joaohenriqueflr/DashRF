@@ -8,7 +8,6 @@ from dash.exceptions import PreventUpdate
 from flask import current_app
 
 from services.access import DATABASE_PATH, current_profile, has_gwm_access
-from services.fx_recon import mock_data
 from services.fx_recon.component import Workspace
 from services.fx_recon.repository import ReconRepository
 
@@ -28,7 +27,7 @@ def layout():
             children=dmc.DatePickerInput(
                 id="fx-recon-dates",
                 type="range",
-                label="UGM date range (Dt Begin)",
+                label="UGM date range (DT_REF)",
                 placeholder="All dates",
                 value=[None, None],
                 valueFormat="DD MMM YYYY",
@@ -46,7 +45,7 @@ def layout():
 
 
 def repository():
-    return ReconRepository(DATABASE_PATH, mock_data.load_trades, seed=mock_data.seed_connections, demo=True)
+    return ReconRepository(DATABASE_PATH)
 
 
 clientside_callback(

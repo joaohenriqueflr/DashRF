@@ -4,6 +4,7 @@ from copy import deepcopy
 from decimal import Decimal, InvalidOperation
 
 SOLVE_FIELDS = {"Strike": "strike", "Barrier Level": "level", "Rebate": "rebate"}
+PRICE_LEVEL_SOLVES = ("Strike", "Barrier Level")
 UNIT_TYPES = ("Percentage", "Nominal")
 
 
@@ -26,6 +27,21 @@ def solve_choices(leg):
     return ["Strike", *(("Barrier Level", "Rebate") if leg.get("barrier") in ("KI", "KO") else ())]
 
 
+def linked_solve_choices(leg, active):
+    others = {item["solve"] for _, item in active if item is not leg}
+    allowed = ("Rebate",) if "Rebate" in others else PRICE_LEVEL_SOLVES if others else SOLVE_FIELDS
+    return [choice for choice in solve_choices(leg) if choice in allowed]
+
+
+def solve_characteristics(active):
+    characteristics = {leg["solve"] for _, leg in active}
+    return tuple(solve for solve in SOLVE_FIELDS if solve in characteristics)
+
+
+def solve_member_labels(active):
+    return ", ".join(f"Leg {index + 1} {leg['solve']}" for index, leg in active)
+
+
 def validate_solve_groups(strategy):
     active = active_solve_legs(strategy)
     for leg in strategy["legs"]:
@@ -40,8 +56,9 @@ def validate_solve_groups(strategy):
             raise ValueError("A barrier or rebate solve requires KI or KO.")
         if leg[SOLVE_FIELDS[solve]] is not None:
             raise ValueError(f"The original {solve.lower()} must be blank on every solved leg.")
-    if len({leg["solve"] for _, leg in active}) > 1:
-        raise ValueError("All linked legs must solve the same characteristic. Independent solves are not supported.")
+    characteristics = solve_characteristics(active)
+    if "Rebate" in characteristics and len(characteristics) > 1:
+        raise ValueError("A rebate can only share a solve with another rebate.")
     if len(active) > 1 and strategy["unit"] not in UNIT_TYPES:
         raise ValueError("Choose a global quote unit for the shared solve.")
     return {1: active} if active else {}
@@ -51,16 +68,16 @@ def apply_solved_value(strategy, solve_group, value):
     members = validate_solve_groups(strategy).get(solve_group)
     if not members:
         raise ValueError("Solve group not found.")
-    field = SOLVE_FIELDS[members[0][1]["solve"]]
+    characteristics = solve_characteristics(members)
     try:
         number = Decimal(str(value))
     except InvalidOperation as exc:
         raise ValueError("Invalid resolved value.") from exc
-    if not number.is_finite() or number < 0 or (field != "rebate" and number == 0):
-        raise ValueError(f"Invalid resolved {members[0][1]['solve'].lower()}.")
+    if not number.is_finite() or number < 0 or (characteristics != ("Rebate",) and number == 0):
+        raise ValueError(f"Invalid resolved {' + '.join(characteristics).lower()}.")
     result = deepcopy(strategy)
-    for index, _ in members:
-        result["legs"][index][field] = number
+    for index, leg in members:
+        result["legs"][index][SOLVE_FIELDS[leg["solve"]]] = number
     return result
 
 

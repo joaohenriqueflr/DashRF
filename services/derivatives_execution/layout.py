@@ -8,7 +8,7 @@ from dash import dcc, html
 from dash_iconify import DashIconify
 
 from services.derivatives_rfq_state import LOCAL_TZ
-from services.derivatives_solves import active_solve_legs, linked_final_fields
+from services.derivatives_solves import active_solve_legs, linked_final_fields, solve_characteristics, solve_member_labels
 
 from .calculations import decimal_value, leg_fields, pricing_basis
 from .grids import FIELD_LABELS, display_number, premium
@@ -289,7 +289,7 @@ def original_card(data):
             ], className="ex-original-terms"),
             html.Div(html.Table([html.Thead(html.Tr([html.Th(heading, scope="col") for heading in headings])),
                                  html.Tbody(rows)], className="ex-leg-table"), className="ex-table-scroll"),
-            html.Div(f"{'Shared ' if len(active) > 1 else ''}{active[0][1]['solve']} Solve · {target_premium(strategy)}",
+            html.Div(f"{'Shared ' if len(active) > 1 else ''}{' + '.join(solve_characteristics(active))} Solve · {target_premium(strategy)}",
                      className="ex-solve-strip") if active else None,
         ], className="ex-original-content")
     quantity = original["qty"] if original["qty"] is not None else original["volume"]
@@ -425,6 +425,9 @@ def final_detail(data, row):
     draft = draft_from_strategy(strategy)
     shared_legs = sorted({int(field.split("_")[1]) + 1 for field in shared})
     shared_note = f"Linked {shared[0].split('_')[-1]} · legs " + ", ".join(map(str, shared_legs)) if len(shared) > 1 else None
+    active = active_solve_legs(strategy)
+    if len(solve_characteristics(active)) > 1:
+        shared_note = "Shared Solve · " + solve_member_labels(active)
     if shared_note:
         common.append(shared_note)
     draft.update(id=data["original"].get("display_id", data["rfq_id"]), reference=row["average"],

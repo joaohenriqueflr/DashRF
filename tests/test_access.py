@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from flask import Flask
+from flask import Flask, session
 
 from services import access
 
@@ -134,9 +134,16 @@ class ProfileAccessTests(unittest.TestCase):
                      and node.name in {"restrict_navigation", "update_user_fab"}]
         for function in functions:
             function.decorator_list = []
-        namespace = {"internal_access_denied": access.internal_access_denied, "re": __import__("re")}
+        namespace = {"internal_access_denied": access.internal_access_denied, "current_profile": access.current_profile,
+                     "re": __import__("re")}
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), namespace)
         user = {"user": "GWM User", "role": "gwm"}
         self.assertEqual(namespace["restrict_navigation"](user), ({"display": "none"}, {"display": "none"}))
         self.assertEqual(namespace["restrict_navigation"]({"user": "Trader", "role": "trader"}), ({}, {}))
         self.assertEqual(namespace["update_user_fab"](user)[4], "GWM")
+        with self.server.test_request_context("/"):
+            cached_master = {"key_id": 2, "user": "Cached Master", "role": "master"}
+            self.assertEqual(namespace["update_user_fab"](cached_master)[2], "Log in")
+            session["user_key_id"] = 2
+            badge = namespace["update_user_fab"](cached_master)
+            self.assertEqual((badge[2], badge[4]), ("Trader", "Trader"))

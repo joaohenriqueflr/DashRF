@@ -81,6 +81,19 @@ class PayoffTests(unittest.TestCase):
         fig=payoff_chart_options(data,999,100)
         self.assertAlmostEqual(self.value(fig,100),-2)
 
+    def test_shared_strike_and_barrier_use_one_payoff_assumption(self):
+        data = example()
+        data["legs"][0].update(strike=None, solve="Strike")
+        data["legs"].append(leg(strike=90, barrier="KO", level=None, solve="Barrier Level"))
+        data["legs"][1]["maturity"] = data["legs"][0]["maturity"]
+        data["zero"] = True
+        fixed = deepcopy(data)
+        fixed["legs"][0].update(strike=120, solve="None")
+        fixed["legs"][1].update(level=120, solve="None")
+        actual = payoff_chart_options(data, 0, 120)["series"][0]["data"]
+        self.assertTrue(actual)
+        self.assertEqual(actual, payoff_chart_options(fixed, 0)["series"][0]["data"])
+
     def test_up_knock_out_has_vertical_step_including_rebate_and_ratio(self):
         data=example(ratio=200)
         data["legs"][0].update(barrier="KO",barrier_direction="Up",level=120,rebate=2)
@@ -93,7 +106,7 @@ class PayoffTests(unittest.TestCase):
         data["reference"]=100
         item=data["legs"][0]
         item.update(strike=100,barrier="KO",level=120)
-        for observation in ("Continuous", "Discrete — Close", "European"):
+        for observation in ("Continuous", "Discrete", "European"):
             item["observation"]=observation
             fig=payoff_chart_options(data)
             self.assertEqual([trace["name"] for trace in fig["series"]],["Options P/L"])

@@ -46,9 +46,7 @@ class ActivityMaintenanceService(AIMaintenanceService):
 
     def _authorize(self, conn, user):
         user = self.identity(user)
-        if not isinstance(user, dict) or user.get('role') != 'master' or not conn.execute(
-                "SELECT 1 FROM USER_KEYS WHERE KEY_ID=? AND USR_NAME=? AND ROLE='master' AND FL_ACTIVE=1",
-                (user.get('key_id'), user.get('user'))).fetchone():
+        if not self.has_master_key(conn, user):
             raise PermissionError('Ative um perfil master para configurar atividades.')
         return user
 

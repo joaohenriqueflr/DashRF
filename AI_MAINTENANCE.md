@@ -40,11 +40,11 @@ A missing or stale browser profile does not override a valid signed login.
   prompt, tool and example snapshot inside one SQLite transaction. Conflicts require
   a fresh proposal. Prompt edits fork an activity-specific version so shared prompts
   used by other activities are preserved; previous versions retain their provenance.
-- **Usage:** daily and month-to-date totals, input/output tokens, an hourly or daily
-  chart, and breakdowns by user, routine/feature, model and user × routine/feature.
-  Columns fit the available table width, with wrapped labels and values. Selecting
-  a user/routine row filters usage; the combined table filters both together.
-  **Inspect matching requests** opens the same scope in the request log.
+- **Usage:** one reporting period controls the totals, token flow, usage by person,
+  and the Reliability & Speed charts. The daily heatmap shows the year through the
+  reference date. Expand the tables for input/output token counts by user,
+  routine/feature, model and user × routine/feature. Selecting a user or routine row
+  filters usage. The combined table filters both together.
   Model grouping uses the recorded model; unknown models stay in an Unknown group.
   The combined table counts each routine chat message once by its operational date,
   including messages processed without AI. Multiple model calls and legacy token

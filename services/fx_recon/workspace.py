@@ -85,7 +85,7 @@ def trade_view(trade):
                 currency=trade.currency_label,
                 pair=trade.pair, direction=trade.side.title(),
                 fields=json.loads(json.dumps(fields, default=str)),
-                raw=json.loads(json.dumps(trade.raw, default=str)))
+                raw=json.loads(json.dumps(trade.raw.get("source_record", trade.raw), default=str)))
 
 
 def build_workspace(trades, links, ambiguous, revision, demo, *, date_range=None):
@@ -137,5 +137,6 @@ def build_workspace(trades, links, ambiguous, revision, demo, *, date_range=None
     group_views.sort(key=lambda group: (not group["account"], group["account"],
                                         not any(group["columns"]["UGM"]), group["id"]))
     return dict(revision=revision, demo=demo, trades=visible, groups=group_views,
+                source_trade_count=len(trades),
                 exceptions=EXCEPTIONS, summary=summary, pnl_report=pnl_report(trades.values(), as_of),
                 date_windows={system: [day.isoformat() for day in dates] for system, dates in windows.items()})

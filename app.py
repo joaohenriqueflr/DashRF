@@ -7,7 +7,7 @@ import dash
 import dash_bootstrap_components as dbc
 import dash_mantine_components as dmc
 
-from services.access import install_access_controls, internal_access_denied, load_session_secret
+from services.access import current_profile, install_access_controls, internal_access_denied, load_session_secret
 
 app = Dash(
     __name__,
@@ -239,6 +239,7 @@ app.layout = dmc.MantineProvider(
     Input("current-user", "data"),
 )
 def update_user_fab(current_user):
+    current_user = current_profile(current_user)
     if not current_user or not current_user.get("user"):
         return "--", "--", "Log in", "Enter your secret key to continue.", "", "user-fab user-fab-guest"
     user_name = current_user["user"]

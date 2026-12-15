@@ -16,7 +16,7 @@ def saved_rfq_fixtures():
         ("IBOV", "Call KO", [leg(strike=100, barrier="KO", barrier_direction="Up", solve="Barrier Level")], "+C100 KO?"),
         ("ITUB4", "Synthetic Forward", [leg(strike=100), leg("Put", "Sell", 100)], "+C100 / −P100"),
         ("BOVA11", "Vanilla Put", [leg("Put", strike=90)], "+P90"),
-        ("BBAS3", "Call KO", [leg(strike=100, barrier="KO", barrier_direction="Up", level=130, solve="Rebate", observation="Discrete — Close")], "+C100 KO130"),
+        ("BBAS3", "Call KO", [leg(strike=100, barrier="KO", barrier_direction="Up", level=130, solve="Rebate", observation="Discrete")], "+C100 KO130"),
         ("WEGE3", "Ratio Call Spread", [leg(strike=40), leg(direction="Sell", strike=48, ratio=200)], "+C40 / −2C48"),
         ("ABEV3", "Custom Structure", [leg("Put", strike=90, barrier="KI", barrier_direction="Down", level=85, observation="European"), leg(direction="Sell", strike=110), leg(strike=125, maturity="2027-05-21", ratio=150), leg("Put", strike=70), leg(strike=140)], "+P90 KI85 / −C110 / +1.5C125 / +P70 / +C140"),
     ]

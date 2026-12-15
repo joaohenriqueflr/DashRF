@@ -1,8 +1,8 @@
-"""Deterministic examples consumed through the same source interface as future adapters."""
+"""Deterministic trade and connection fixtures for FX Recon tests."""
 
 from decimal import Decimal
 
-from .calculations import Trade, cambio_pnl
+from services.fx_recon.calculations import Trade, cambio_pnl
 
 
 def _source_trade(system, trade_id, account, direction, quantity, pair="USD/BRL", **extra):

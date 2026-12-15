@@ -3,14 +3,16 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from decimal import Decimal
+import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from services.fx_recon import mock_data
+import fx_recon_fixtures as mock_data
 from services.fx_recon.calculations import Link, Trade, assess_group, cambio_pnl
-from services.fx_recon.repository import SCHEMA, ReconRepository
+from services.fx_recon.repository import ReconRepository
+from services.fx_recon.source_tables import SOURCE_SCHEMA
 
 
 def get_trade(rows, trade_id):
@@ -23,6 +25,14 @@ def group_for(state, key):
 
 def link_for(state, left, right):
     return next(edge for edge in group_for(state, left)["links"] if {edge["source"], edge["target"]} == {left, right})
+
+
+def fixture_repo(path, rows, **options):
+    repo = ReconRepository(path, lambda: rows, **options)
+    with repo.transaction() as conn:
+        conn.executemany("INSERT OR IGNORE INTO FX_CAMBIO (ID) VALUES (?)",
+                         [(row["trade_id"],) for row in rows if row["system"] == "CAMBIO"])
+    return repo
 
 
 class CalculationTests(TestCase):
@@ -100,7 +110,7 @@ class RepositoryTests(TestCase):
         self.addCleanup(temp.cleanup)
         self.db = Path(temp.name) / "fx.db"
         self.rows = mock_data.load_trades()
-        self.repo = ReconRepository(self.db, lambda: self.rows, seed=mock_data.seed_connections, demo=True)
+        self.repo = fixture_repo(self.db, self.rows, seed=mock_data.seed_connections, demo=True)
         self.state, _, _ = self.repo.workspace()
 
     def key(self, trade_id):
@@ -168,8 +178,8 @@ class RepositoryTests(TestCase):
     def test_empty_restored_schema_initializes_workspace(self):
         path = self.db.parent / "schema-only.db"
         with closing(sqlite3.connect(path)) as conn:
-            conn.executescript(SCHEMA)
-        state, _, _ = ReconRepository(path, lambda: self.rows).workspace()
+            conn.executescript(SOURCE_SCHEMA)
+        state, _, _ = fixture_repo(path, self.rows).workspace()
         self.assertEqual(state["summary"]["ugm"], 10)
 
     def test_date_range_filters_dt_begin_and_pads_candidate_windows(self):
@@ -243,10 +253,11 @@ class RepositoryTests(TestCase):
                             ("CX-24150", "MO-24150-1")]:
             self.assertNotIn(self.key(mor), group_for(state, self.key(cambio))["columns"]["MOR"])
         with closing(sqlite3.connect(self.db)) as conn:
-            statuses = conn.execute("""
-                SELECT PREVIOUS_STATUS, NEW_STATUS, ACTOR FROM FX_RECON_CONNECTION_EVENT
-                WHERE ACTION IN ('reject', 'remove') ORDER BY ID
-            """).fetchall()
+            events = [event for (payload,) in conn.execute("SELECT RECON_LINKS FROM FX_CAMBIO")
+                      for link in json.loads(payload) for event in link["EVENTS"]
+                      if event["ACTION"] in ("reject", "remove")]
+        statuses = [(event["PREVIOUS_STATUS"], event["NEW_STATUS"], event["ACTOR"])
+                    for event in sorted(events, key=lambda event: event["AT"])]
         self.assertEqual(statuses, [("suggested", "rejected", "Trader"), ("confirmed", "removed", "Trader")])
 
     def test_ambiguity_stays_manual_and_updates_on_source_refresh(self):
@@ -307,8 +318,145 @@ class RepositoryTests(TestCase):
     def test_trade_ids_can_repeat_across_systems(self):
         rows = [dict(row, trade_id="shared-id") for row in self.rows
                 if row["trade_id"] in ("UG-81034", "CX-24081", "MO-24081-1")]
-        repo = ReconRepository(self.db.parent / "duplicate-source-ids.db", lambda: rows)
+        repo = fixture_repo(self.db.parent / "duplicate-source-ids.db", rows)
         state, _, _ = repo.workspace()
         self.assertEqual(len(state["trades"]), 3)
         self.assertEqual(len(state["groups"]), 2)
         self.assertEqual(len([link for group in state["groups"] for link in group["links"]]), 1)
+
+
+class SQLiteSourceTests(TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.db = Path(temp.name) / "fx.db"
+        self.repo = ReconRepository(self.db)
+
+    def insert(self, table, **fields):
+        columns = ", ".join(fields)
+        placeholders = ", ".join("?" for _ in fields)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute(f"INSERT INTO {table} ({columns}) VALUES ({placeholders})", tuple(fields.values()))
+
+    def change(self, model, kind, **values):
+        state, receipt, _ = self.repo.workspace(
+            {"type": kind, "revision": model["revision"], **values}, actor="Trader",
+        )
+        self.assertFalse(receipt.get("error"), receipt)
+        return state
+
+    def load_chain(self):
+        self.insert("FX_UGM", ID="0001", ACCOUNT="710482", DT_REF="2026-12-15", VLR_BRL="5425000.00",
+                    VLR_ME="1000000", CURRENCY="USD", DIRECTION="Compra", DT_SETTLEMENT="2026-12-17",
+                    SPREAD="0.0500", PNL="2500.00", FX_GWM="5.4250", FX_IB="5.4225")
+        self.insert("FX_CAMBIO", ID="0001", ACCOUNT="710482", DT_START="2026-12-16T09:00:00",
+                    VLR_BRL="5425000.0000", VLR_ME="1000000", CURRENCY="USD", DIRECTION="V",
+                    DT_SETTLEMENT="2026-12-17", FX_GWM="5.4250", FX_IB="5.4225")
+        self.insert("FX_MOR", ID_MOR="0001", ID_CAMBIO="0001", DT_START="2026-12-16",
+                    DT_SETTLEMENT="2026-12-17", DT_BOOK="2026-12-18", VLR_BRL="5425000",
+                    VLR_ME="-1000000", CURRENCY="USD", FX_GWM="5.4250")
+        self.insert("FX_MOR", ID_MOR="0002", ID_CAMBIO="0001", DT_START="2026-12-16",
+                    DT_SETTLEMENT="2026-12-17", DT_BOOK="2026-12-19", VLR_BRL="-5422500",
+                    VLR_ME="1000000", CURRENCY="USD", FX_IB="5.4225")
+
+    def test_new_tables_drive_reconciliation_and_expose_original_fields(self):
+        empty, _, _ = self.repo.workspace()
+        self.assertFalse(empty["demo"])
+        self.assertEqual(empty["source_trade_count"], 0)
+        self.load_chain()
+        state, _, _ = self.repo.workspace(date_range=["2026-12-15", "2026-12-15"])
+        self.assertEqual(state["source_trade_count"], 4)
+        ugm, cambio, first, second = (next(key for key, trade in state["trades"].items()
+                                           if (trade["system"], trade["trade_id"]) == pair)
+                                     for pair in [("UGM", "0001"), ("CAMBIO", "0001"),
+                                                  ("MOR", "0001"), ("MOR", "0002")])
+        self.assertEqual(state["trades"][ugm]["raw"]["SPREAD"], "0.0500")
+        self.assertEqual(state["trades"][cambio]["raw"]["VLR_BRL"], "5425000.0000")
+        self.assertEqual(state["trades"][cambio]["raw"]["VLR_ME"], "1000000")
+        self.assertEqual(state["trades"][cambio]["fields"]["quantity"], "-1,000,000")
+        self.assertEqual(state["trades"][cambio]["fields"]["dt_begin"], "2026-12-16")
+        self.assertEqual(state["trades"][first]["account"], "710482")
+        self.assertEqual(state["trades"][first]["direction"], "Sell")
+        self.assertEqual(state["trades"][second]["direction"], "Buy")
+        self.assertEqual(state["trades"][second]["fields"]["fx_rate"], "5.4225")
+        for key, day in [(first, "2026-12-18"), (second, "2026-12-19")]:
+            self.assertEqual(state["trades"][key]["fields"]["book_date"], day)
+            self.assertEqual(state["trades"][key]["raw"]["DT_BOOK"], day)
+            edge = link_for(state, cambio, key)
+            self.assertEqual(edge["status"], "suggested")
+            self.assertEqual(edge["reference"], "0001")
+            state = self.change(state, "confirm", link_id=edge["id"], link_version=edge["version"])
+        state = self.change(state, "link", source=ugm, target=cambio)
+        group = group_for(state, ugm)
+        self.assertEqual(group["status"], "reconciled")
+        self.assertEqual(group["figures"]["mor_pnl"], "+2,500.00")
+        state, _, _ = ReconRepository(self.db).workspace()
+        self.assertEqual(group_for(state, ugm)["status"], "reconciled")
+
+    def test_mor_arrival_before_cambio_and_conflicting_account(self):
+        self.repo.workspace()
+        self.insert("FX_MOR", ID_MOR="early", ID_CAMBIO="parent", CURRENCY="USD", VLR_ME="-10", FX_GWM="5")
+        self.insert("FX_MOR", ID_MOR="conflict", ID_CAMBIO="parent", ACCOUNT="other", CURRENCY="USD",
+                    VLR_ME="10", FX_IB="4")
+        state, _, _ = self.repo.workspace()
+        early = next(key for key, trade in state["trades"].items() if trade["trade_id"] == "early")
+        self.assertFalse(state["trades"][early]["account"])
+        self.assertFalse(group_for(state, early)["links"])
+        self.insert("FX_CAMBIO", ID="parent", ACCOUNT="account", CURRENCY="USD", VLR_ME="10",
+                    DIRECTION="SELL", FX_GWM="5", FX_IB="4")
+        state, _, _ = self.repo.workspace()
+        self.assertEqual(state["trades"][early]["account"], "account")
+        self.assertEqual(len(group_for(state, early)["links"]), 1)
+        conflict = next(key for key, trade in state["trades"].items() if trade["trade_id"] == "conflict")
+        self.assertFalse(state["trades"][conflict]["account"])
+        self.assertFalse(group_for(state, conflict)["links"])
+        self.assertIn("AMBIGUOUS_REFERENCE_ID", group_for(state, conflict)["exceptions"])
+
+    def test_migration_moves_live_links_and_drops_legacy_tables(self):
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.executescript(SOURCE_SCHEMA.replace(",\n    RECON_LINKS TEXT NOT NULL DEFAULT '[]'", ""))
+            conn.executescript("""
+                CREATE TABLE FX_RECON_STATE (ID INTEGER PRIMARY KEY);
+                CREATE TABLE FX_RECON_TRADE (TRADE_KEY TEXT PRIMARY KEY);
+                CREATE TABLE FX_RECON_CONNECTION (
+                    ID INTEGER PRIMARY KEY, SOURCE_KEY TEXT, TARGET_KEY TEXT, METHOD TEXT, STATUS TEXT,
+                    REFERENCE_ID TEXT, CREATED_AT TEXT, CREATED_BY TEXT, UPDATED_AT TEXT, UPDATED_BY TEXT,
+                    VERSION INTEGER, SUPPRESSED INTEGER
+                );
+                CREATE TABLE FX_RECON_CONNECTION_EVENT (
+                    ID INTEGER PRIMARY KEY, CONNECTION_ID INTEGER REFERENCES FX_RECON_CONNECTION(ID),
+                    ACTION TEXT, PREVIOUS_STATUS TEXT, NEW_STATUS TEXT, METHOD TEXT, REFERENCE_ID TEXT,
+                    AT TEXT, ACTOR TEXT, VERSION INTEGER
+                );
+                INSERT INTO FX_RECON_CONNECTION VALUES
+                    (1, '["UGM","FX_UGM:0001"]', '["CAMBIO","FX_CAMBIO:0001"]', 'manual', 'confirmed',
+                     '', '2026-12-15', 'Trader', '2026-12-15', 'Trader', 1, 0),
+                    (2, '["CAMBIO","FX_CAMBIO:0001"]', '["MOR","FX_MOR:0002"]', 'automatic', 'rejected',
+                     '0001', '2026-12-14', 'Trader', '2026-12-15', 'Trader', 2, 1),
+                    (3, '["UGM","0001"]', '["CAMBIO","0001"]', 'manual', 'confirmed',
+                     '', '2026-12-15', 'Demo setup', '2026-12-15', 'Demo setup', 1, 0);
+                INSERT INTO FX_RECON_CONNECTION_EVENT VALUES
+                    (1, 1, 'link', NULL, 'confirmed', 'manual', '', '2026-12-15', 'Trader', 1),
+                    (2, 2, 'reject', 'suggested', 'rejected', 'automatic', '0001', '2026-12-15', 'Trader', 2),
+                    (3, 3, 'seed', NULL, 'confirmed', 'manual', '', '2026-12-15', 'Demo setup', 1);
+            """)
+        self.load_chain()
+        state, _, _ = self.repo.workspace()
+        rows = self.connection_payload()
+        self.assertEqual({row["ID"] for row in rows if row["ID"] in ("1", "2", "3")}, {"1", "2"})
+        self.assertEqual(rows[0]["EVENTS"][0]["ACTOR"], "Trader")
+        self.assertTrue(next(row for row in rows if row["ID"] == "2")["SUPPRESSED"])
+        self.assertEqual({link["status"] for group in state["groups"] for link in group["links"]},
+                         {"confirmed", "suggested"})
+        with closing(sqlite3.connect(self.db)) as conn:
+            tables = {row[0] for row in conn.execute("""
+                SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB 'FX_*'
+            """)}
+        self.assertEqual(tables, {"FX_UGM", "FX_CAMBIO", "FX_MOR"})
+        reloaded, _, _ = self.repo.workspace()
+        self.assertEqual(reloaded["revision"], state["revision"])
+
+    def connection_payload(self):
+        with closing(sqlite3.connect(self.db)) as conn:
+            payload = conn.execute("SELECT RECON_LINKS FROM FX_CAMBIO WHERE ID = '0001'").fetchone()[0]
+        return json.loads(payload)

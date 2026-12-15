@@ -8,8 +8,9 @@ from services.derivatives_rfq_state import blank, leg
 from services.derivatives_execution.calculations import final_suggestions
 from services.derivatives_execution.grids import columns
 from services.derivatives_execution.workflow import edit_fields, validate_row
+from services.derivatives_quotes import validate_quote
 from services.derivatives_solves import apply_solved_value, validate_forward, validate_solve_groups
-from services.derivatives_strategy import economic_terms, strategy_from_draft, unpack_strategy
+from services.derivatives_strategy import LEG_FIELDS, economic_terms, normalize_barrier_description, strategy_from_draft, unpack_strategy
 
 
 def forward(*, short=False, solved=True, strike=100, **changes):
@@ -26,7 +27,25 @@ def forward(*, short=False, solved=True, strike=100, **changes):
     return strategy_from_draft(drafting)
 
 
+def mixed_solve():
+    structure = forward(strategy="Collar")
+    structure["legs"][1].update(strike=90, barrier="KI", level=None, observation="Discrete", solve="Barrier Level")
+    return structure
+
+
 class SharedSolveTests(unittest.TestCase):
+    def test_saved_discrete_barrier_uses_the_current_label(self):
+        strategy = forward(solved=False)
+        for separator in ("-", "–", "—", ""):
+            old_label = " ".join(part for part in ("Discrete", separator, "Close") if part)
+            with self.subTest(separator=separator):
+                strategy["legs"][0].update(barrier="KO", level=118, observation=old_label)
+                restored = unpack_strategy(strategy, saved=True)
+                self.assertEqual(restored["legs"][0]["observation"], "Discrete")
+                self.assertEqual(strategy["legs"][0]["observation"], old_label)
+                self.assertEqual(normalize_barrier_description(f"KO 118% · {old_label}"), "KO 118% · Discrete")
+                self.assertNotIn(old_label, LEG_FIELDS["observation"]["enum"])
+
     def test_strict_group_and_legacy_normalization(self):
         shared = forward()
         self.assertEqual(list(validate_solve_groups(shared)), [1])
@@ -40,12 +59,37 @@ class SharedSolveTests(unittest.TestCase):
         self.assertEqual([item["solve_group"] for item in restored["legs"]], [None, 1])
         self.assertEqual([item["strike"] for item in restored["legs"]], [90, None])
         for changes in (dict(solve_group=None), dict(solve_group=True), dict(strike=110),
-                        dict(solve="Rebate"), dict(solve="Barrier Level", barrier="KI")):
+                        dict(solve="Rebate", barrier="KI"), dict(solve="Barrier Level")):
             with self.subTest(changes=changes):
                 bad = forward()
                 bad["legs"][1].update(changes)
                 with self.assertRaises(ValueError):
                     unpack_strategy({"result": economic_terms(bad), "concerns": []})
+
+    def test_mixed_solve_uses_one_quote_and_links_final_fields(self):
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                structure = mixed_solve()
+                if reverse:
+                    structure["legs"].reverse()
+                restored = unpack_strategy({"result": economic_terms(structure), "concerns": []})
+                quote = validate_quote(restored, {"status": "ACTIVE", "value": "101.25", "unit": "Percentage"})
+                self.assertEqual((quote["value"], quote["solve_group"]), ("101.25", 1))
+                with self.assertRaisesRegex(ValueError, "positive"):
+                    validate_quote(restored, {**quote, "value": 0})
+                solved = apply_solved_value(restored, 1, quote["value"])
+                strike, barrier = (1, 0) if reverse else (0, 1)
+                self.assertEqual(solved["legs"][strike]["strike"], Decimal("101.25"))
+                self.assertEqual(solved["legs"][barrier]["level"], Decimal("101.25"))
+                self.assertEqual(solved["legs"][barrier]["strike"], 90)
+                final = final_suggestions(restored, {**quote, "reference": "50.30"}, "50.42")
+                strike_key, barrier_key = f"leg_{strike}_strike", f"leg_{barrier}_level"
+                self.assertEqual((final[strike_key], final[barrier_key]), ("51.0503", "51.0503"))
+                row = {"final": final, "manual": []}
+                primary = barrier_key if reverse else strike_key
+                edit_fields({"original": {"strategy": restored}}, row, 2, {primary: "51.1500"})
+                self.assertEqual((final[strike_key], final[barrier_key]), ("51.1500", "51.1500"))
+                validate_row(row, 2, restored)
 
     def test_simple_forward_validation(self):
         classification = {"family": "Synthetic Forward", "subtypes": ["Vanilla"]}

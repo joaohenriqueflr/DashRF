@@ -91,6 +91,7 @@ class MaintenanceTests(unittest.TestCase):
         server.config["DASHRF_PROFILE_ACCESS"] = True
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("ALTER TABLE USER_KEYS ADD COLUMN EMAIL TEXT")
+            conn.execute("UPDATE USER_KEYS SET ROLE=' Master ' WHERE KEY_ID=?", (MASTER["key_id"],))
         with server.test_request_context("/"):
             session["user_key_id"] = MASTER["key_id"]
             for browser_profile in (None, {}, TRADER, {**MASTER, "role": "trader", "user": "Stale name"}):
@@ -438,6 +439,12 @@ class MaintenanceUITests(unittest.TestCase):
             ("activities", "Configurar Atividades"),
             ("chats", "Routine Chats"),
         ])
+        layout = json.dumps(response.json)
+        self.assertNotIn("aim-reliability-period", layout)
+        self.assertNotIn("aim-usage-inspect", layout)
+        refresh = next(props for props in self.component_props(response.json, "Div")
+                       if props.get("className") == "aim-actions aim-refresh-actions")
+        self.assertEqual([child["props"]["id"] for child in refresh["children"]], ["aim-refreshed", "aim-refresh"])
         self.assertEqual(self.client.get("/_dash-dependencies").status_code, 200)
 
     def test_metadata_and_data_callbacks_reject_non_master(self):
@@ -466,6 +473,11 @@ class MaintenanceUITests(unittest.TestCase):
                     signed_session["user_key_id"] = TRADER["key_id"]
                 response = self.dispatch("aim-shell.style", {"current-user.data": MASTER})
                 self.assertEqual(response["aim-shell"]["style"], {"display": "none"})
+                self.assertIn("Trader (trader)", response["aim-access-message"]["children"][0])
+                with self.client.session_transaction() as signed_session:
+                    signed_session.clear()
+                response = self.dispatch("aim-shell.style", {"current-user.data": MASTER})
+                self.assertIn("sign in again", response["aim-access-message"]["children"])
             finally:
                 with self.client.session_transaction() as signed_session:
                     signed_session.clear()
@@ -532,12 +544,12 @@ class MaintenanceUITests(unittest.TestCase):
         flow = charts["aim-token-flow-options"]["series"][0]
         self.assertEqual(flow["type"], "sankey")
         links = flow["data"]
-        self.assertEqual(sum(weight for source, _, weight in links if source.startswith("asset:")), 165)
-        self.assertEqual(sum(weight for source, _, weight in links if source.startswith("activity:")), 165)
+        self.assertEqual(sum(weight for source, _, weight, _ in links if source.startswith("asset:")), 165)
+        self.assertEqual(sum(weight for source, _, weight, _ in links if source.startswith("activity:")), 165)
         people = charts["aim-usage-by-person-options"]["series"][0]
         self.assertEqual(people["type"], "pie")
-        self.assertEqual(people["innerSize"], "71%")
-        self.assertEqual(people["data"], [{"name": "Alice", "y": 165}])
+        self.assertEqual([(point["name"], point["y"]) for point in people["data"]], [("Alice", 165)])
+        self.assertIn("100.0%", json.dumps(content))
         self.assertFalse(list(self.component_props(content, "Graph")))
         self.assertFalse(list(self.component_props(content, "AgGrid")))
         tables = {grid["id"]: grid for grid in self.component_props(response["aim-usage-tables"]["children"], "AgGrid")}
@@ -553,7 +565,7 @@ class MaintenanceUITests(unittest.TestCase):
         self.assertEqual(response["aim-usage-user"]["value"], "Alice")
         self.assertEqual(response["aim-usage-workload"]["value"], scope)
 
-    def test_year_to_date_shows_calendar_and_inspects_matching_year(self):
+    def test_year_to_date_shows_calendar_with_filtered_token_scale(self):
         scope = scope_value("routines", "NTNB_RUN")
         response = self.dispatch("aim-usage-content.children", {"aim-usage-date.date": "2026-11-09",
             "aim-usage-user.value": "Alice", "aim-usage-workload.value": scope, "aim-period.value": "YTD"})
@@ -567,18 +579,18 @@ class MaintenanceUITests(unittest.TestCase):
         self.assertEqual(props["data"], {"2026-11-08": 132, "2026-11-09": 25})
         self.assertTrue(props["withTooltip"])
         self.assertIn("09 Nov 2026 · 25 tokens", heatmap["aim-usage-calendar-range"]["children"])
-        linked = self.page.navigation_changes(self.engine, "aim-usage-inspect", {"tab": "usage"},
-                                              ("2026-11-09", "Alice", scope, "YTD"))
-        self.assertEqual((linked["tab"], linked["start"], linked["end"], linked["user"], linked["workload"]),
-                         ("requests", "2026-01-01", "2026-11-09", "Alice", scope))
+        self.assertIn("132 tokens", json.dumps(heatmap["aim-usage-calendar-scale"]["children"]))
 
-    def test_reliability_control_changes_timing_scope_independently(self):
+    def test_reporting_period_changes_usage_and_reliability_together(self):
         values = {"aim-usage-date.date": "2026-11-09", "aim-usage-user.value": ALL,
-                  "aim-usage-workload.value": ALL, "aim-period.value": "YTD"}
-        for period, expected_range, count in (("DLY", "09 Nov 2026", 4), ("MTD", "01 Nov – 09 Nov 2026", 5),
-                                             ("YTD", "01 Jan – 09 Nov 2026", 5)):
-            result = self.dispatch("aim-reliability-content.children", {**values, "aim-reliability-period.value": period},
-                                   "aim-reliability-period.value")
+                  "aim-usage-workload.value": ALL}
+        for period, expected_range, count, tokens in (("DLY", "09 Nov 2026", 4, 33), ("MTD", "01 Nov – 09 Nov 2026", 5, 165),
+                                                     ("YTD", "01 Jan – 09 Nov 2026", 5, 165)):
+            values["aim-period.value"] = period
+            usage = self.dispatch("aim-usage-content.children", values, "aim-period.value")
+            totals = list(self.component_props(usage["aim-usage-content"]["children"], "Dd"))
+            self.assertEqual((totals[0]["children"], totals[2]["children"]), (str(tokens), str(count)))
+            result = self.dispatch("aim-reliability-content.children", values, "aim-period.value")
             self.assertEqual(result["aim-reliability-range"]["children"], expected_range)
             self.assertIn(f"1 / {count}", json.dumps(result["aim-reliability-health"]))
             content = result["aim-reliability-content"]["children"]
@@ -637,12 +649,12 @@ class MaintenanceUITests(unittest.TestCase):
         state = {key: None for key, _, _ in self.page.NAV_PROPS}
         state.update(FILTERS, tab="chats", chat_query="original search", request_query="stale filter", request_status="failed",
                      selected_chat=1, selected_request=3, backstack=[])
-        linked = self.page.navigation_changes(self.engine, "aim-chat-requests", state, ())
+        linked = self.page.navigation_changes(self.engine, "aim-chat-requests", state)
         self.assertEqual((linked["start"], linked["end"]), ("2026-11-08", "2026-11-09"))
         self.assertEqual(linked["request_query"], "")
         self.assertEqual(linked["chat_id"], 1)
         self.assertEqual(self.engine.browse("requests", linked)["count"], 3)
-        restored = self.page.navigation_changes(self.engine, "aim-back", linked, ())
+        restored = self.page.navigation_changes(self.engine, "aim-back", linked)
         self.assertEqual(restored["request_query"], "stale filter")
         self.assertEqual(restored["chat_query"], "original search")
 

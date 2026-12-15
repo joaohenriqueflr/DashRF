@@ -96,13 +96,25 @@ class UserKeysTests(unittest.TestCase):
         self.assertIn("Only master", self.page.create_key(1, "Forbidden", "master", profile, 0)[1])
 
     def test_login_remembers_identity_in_signed_server_session(self):
+        from dash import no_update
         from flask import Flask, session
 
         server = Flask(__name__)
         server.secret_key = "user-keys-test-only"
+        server.config["DASHRF_PROFILE_ACCESS"] = True
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE USER_KEYS SET ROLE=' Master ' WHERE KEY_ID=3")
+        self.page.ensure_user_keys_table()
         with server.test_request_context():
+            master, _, _ = self.page.activate_key(1, "test-master-key")
+            self.assertEqual(session["user_key_id"], 3)
+            self.assertEqual(self.page.toggle_admin_panel(None), {"display": "block"})
+            self.assertEqual(len(self.page.load_keys_grid(0, None)), len(self.records))
             self.page.activate_key(1, "test-trader-key")
             self.assertEqual(session["user_key_id"], 8)
+            self.assertEqual(self.page.toggle_admin_panel(master), {"display": "none"})
+            self.assertEqual(self.page.load_keys_grid(0, master), [])
+            self.assertIs(self.page.create_key(1, "Forbidden", "master", master, 0)[0], no_update)
 
     def test_aps_role_is_stored_uppercase_for_existing_and_new_keys(self):
         with closing(sqlite3.connect(self.db)) as conn, conn:

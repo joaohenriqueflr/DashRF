@@ -65,7 +65,7 @@
 .dp-more-legs { font-size:9px; color:var(--dp-muted); white-space:nowrap; flex-shrink:0; }
 .dp-category { display:inline-flex; align-self:flex-start; border-radius:4px; padding:4px 7px; font-size:9px; font-weight:700; letter-spacing:.04em; }
 .dp-category-premium { background:var(--dp-premium-bg);color:var(--dp-premium-text); }
-.dp-category-strike { background:var(--dp-strike-bg);color:var(--dp-strike-text); }
+.dp-category-strike,.dp-category-linked { background:var(--dp-strike-bg);color:var(--dp-strike-text); }
 .dp-category-barrier { background:var(--dp-barrier-bg);color:var(--dp-barrier-text); }
 .dp-category-rebate { background:var(--dp-rebate-bg);color:var(--dp-rebate-text); }
 .dp-quote-card { position:relative; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:3px; height:46px; width:100%; border:1px solid var(--dp-card-border); border-radius:5px; background:var(--dp-row); color:var(--dp-text); font-variant-numeric:tabular-nums; }

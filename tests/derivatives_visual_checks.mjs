@@ -351,6 +351,13 @@ export async function runDerivativeVisualChecks() {
     assert.match(sharedText,/Shared Strike Solve X: Legs 1, 2/);
     assert.equal((sharedText.match(/Target Structure Premium/g)||[]).length,1);
     assert.match(sharedText,/0[.]05% · Bid/);
+    const mixed = api.reduceFields(linked,[{id:id('solve','a'),value:'Barrier Level'}]);
+    assert.equal(mixed.data.legs[0].strike,105);
+    assert.equal(mixed.data.legs[0].level,null);
+    assert.equal(mixed.data.legs[1].solve,'Strike');
+    assert.equal(mixed.data.premium,0.05);
+    assert.match(api.rfqText(mixed.data), /Shared Solve X: Leg 1 Barrier Level, Leg 2 Strike/);
+    assert.equal(api.reduceFields(mixed,[{id:id('solve','a'),value:'Rebate'}]),null);
     const single=toggle('solve','b',false,linked);
     assert.equal(single.data.legs[1].solve_group,null);
     assert.equal(single.data.legs[1].strike,null);

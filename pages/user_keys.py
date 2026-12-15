@@ -9,6 +9,8 @@ from dash import Input, Output, State, callback, dcc, html, no_update, register_
 import dash_ag_grid as dag
 import dash_bootstrap_components as dbc
 
+from services.access import current_profile, is_master_role
+
 register_page(__name__, path="/keys", name="Access")
 
 BASE_DIR = Path(__file__).resolve().parents[1]
@@ -56,10 +58,8 @@ def ensure_user_keys_table():
             ON USER_KEYS (SECRET_KEY)
             """
         )
-        master_count = conn.execute(
-            "SELECT COUNT(*) FROM USER_KEYS WHERE ROLE = 'master' AND FL_ACTIVE = 1"
-        ).fetchone()[0]
-        if master_count == 0:
+        active_roles = conn.execute("SELECT ROLE FROM USER_KEYS WHERE FL_ACTIVE = 1")
+        if not any(is_master_role(role) for (role,) in active_roles):
             master_key = secrets.token_urlsafe(12)
             conn.execute(
                 """
@@ -237,12 +237,18 @@ def activate_key(n_clicks, secret_key):
     return user_data, f"Active session: {row['USR_NAME']} ({row['ROLE']}).", ""
 
 
+def can_manage_keys(user):
+    if has_request_context() and current_app.config.get("DASHRF_PROFILE_ACCESS"):
+        user = current_profile(user, DATABASE_PATH)
+    return isinstance(user, dict) and is_master_role(user.get("role"))
+
+
 @callback(
     Output("keys-admin-panel", "style"),
     Input("current-user", "data"),
 )
 def toggle_admin_panel(current_user):
-    if current_user and current_user.get("role") == "master":
+    if can_manage_keys(current_user):
         return {"display": "block"}
     return {"display": "none"}
 
@@ -253,7 +259,7 @@ def toggle_admin_panel(current_user):
     Input("current-user", "data"),
 )
 def load_keys_grid(_refresh, current_user):
-    if not current_user or current_user.get("role") != "master":
+    if not can_manage_keys(current_user):
         return []
     try:
         with closing(sqlite3.connect(DATABASE_PATH)) as conn, conn:
@@ -290,7 +296,7 @@ def load_keys_grid(_refresh, current_user):
     prevent_initial_call=True,
 )
 def create_key(n_clicks, user_name, role, current_user, refresh_value):
-    if not current_user or current_user.get("role") != "master":
+    if not can_manage_keys(current_user):
         return no_update, "Only master users can create keys."
     if not user_name:
         return no_update, "Enter a user name before creating a key."

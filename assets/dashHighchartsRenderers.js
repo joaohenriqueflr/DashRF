@@ -190,14 +190,19 @@
 
     function positionDonutTotal() {
         var center = this.series[0].center;
+        var x = this.plotLeft + center[0];
+        var y = this.plotTop + center[1];
         if (!this.donutTotalLabel) {
-            this.donutTotalLabel = this.renderer
-                .text("<b>" + this.options.custom.donutTotal + "</b><br/>tokens")
-                .attr({align: "center"})
-                .css({color: "#334155", fontSize: "13px", pointerEvents: "none"})
-                .add();
+            this.donutTotalLabel = this.renderer.text(this.options.custom.donutTotal)
+                .addClass("aim-donut-total").attr({align: "center", zIndex: 4}).add();
+            this.donutUnitLabel = this.renderer.text("tokens")
+                .addClass("aim-donut-unit").attr({align: "center", zIndex: 4}).add();
         }
-        this.donutTotalLabel.attr({x: this.plotLeft + center[0], y: this.plotTop + center[1] - 3});
+        this.donutTotalLabel.css({fontSize: "24px"});
+        var width = this.donutTotalLabel.getBBox(true).width;
+        var size = Math.min(24, 24 * (center[3] - 14) / Math.max(1, width));
+        this.donutTotalLabel.css({fontSize: Math.max(10, size) + "px"}).attr({x: x, y: y + 2});
+        this.donutUnitLabel.attr({x: x, y: y + 22});
     }
 
     dc.highcharts.renderAIUsageChart = function (options, containerId) {
@@ -212,9 +217,6 @@
         });
         if (options.custom && options.custom.donutTotal) {
             chartOptions.chart.events.render = positionDonutTotal;
-            chartOptions.legend = Object.assign({}, options.legend, {
-                events: {itemClick: function () { return false; }}
-            });
         }
         window.requestAnimationFrame(function () {
             renderSpecificChart(containerId, chartOptions);

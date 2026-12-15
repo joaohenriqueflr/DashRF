@@ -9,7 +9,7 @@ from decimal import Decimal, InvalidOperation
 
 from services.derivatives_quotes import display_quotes, response_entries, rfq_recipients
 from services.derivatives_rfq_state import LOCAL_TZ, derivative_rfq_label
-from services.derivatives_solves import active_solve_legs
+from services.derivatives_solves import active_solve_legs, solve_characteristics, solve_member_labels
 from services.derivatives_strategy import unpack_strategy
 
 
@@ -124,7 +124,7 @@ def quote_book(conn, row, strategy=None):
         terms = display_quotes(entries)
         strategy = strategy if strategy is not None else strategy_for(row)
         active = active_solve_legs(strategy) if strategy else []
-        solve = active[0][1]["solve"] if active else None
+        characteristics = solve_characteristics(active)
         quotes, responded = [], set()
         for maker, response in terms.items():
             if response.get("status") == "PASS":
@@ -138,9 +138,11 @@ def quote_book(conn, row, strategy=None):
                 if not amount.is_finite() or amount < 0:
                     continue
                 value = f"{quantity(amount)}{unit}"
-                if solve:
+                if len(characteristics) > 1:
+                    text = f"Shared solve ({solve_member_labels(active)}) {value}"
+                elif characteristics:
                     legs = ", ".join(str(index + 1) for index, _ in active)
-                    text = f"{'Shared ' if len(active) > 1 else ''}{solve} (leg{'s' if len(active)>1 else ''} {legs}) {value}"
+                    text = f"{'Shared ' if len(active) > 1 else ''}{characteristics[0]} (leg{'s' if len(active)>1 else ''} {legs}) {value}"
                 elif response.get("side") == "Ask":
                     text = f"Client pays {value}"
                 elif response.get("side") == "Bid":

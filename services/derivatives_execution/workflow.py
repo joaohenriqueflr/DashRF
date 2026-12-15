@@ -7,7 +7,9 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from services.derivatives_quotes import execution_quote_terms
-from services.derivatives_solves import SOLVE_FIELDS, UNIT_TYPES, active_solve_legs, apply_solved_value, linked_final_fields
+from services.derivatives_solves import (
+    SOLVE_FIELDS, UNIT_TYPES, active_solve_legs, apply_solved_value, linked_final_fields, solve_characteristics,
+)
 
 from .calculations import (ZERO, calculate_executed_size, calculate_gross_revenue, calculate_requested_delta,
                            decimal_value, final_suggestions, leg_fields, rounded, stored, to_signed_premium)
@@ -106,7 +108,7 @@ def accepted_quote(data, expected_source):
         raise ValueError("UGM’s Best quote changed. Review the updated quote and try again.")
     maker = source["maker"]
     active = active_solve_legs(strategy)
-    solution = active[0][1]["solve"] if active else None
+    solution = " + ".join(solve_characteristics(active))
     captured = source["terms"]
     unit, side = captured.get("unit"), captured.get("side")
     if unit not in UNIT_TYPES:
@@ -117,9 +119,8 @@ def accepted_quote(data, expected_source):
     resolved = None
     if solution:
         resolved = apply_solved_value(strategy, 1, value)
-        field = SOLVE_FIELDS[solution]
-        for index, _ in active:
-            resolved["legs"][index][field] = value
+        for index, leg in active:
+            resolved["legs"][index][SOLVE_FIELDS[leg["solve"]]] = value
         resolved["resolved_solve_unit"] = unit
     if not solution:
         to_signed_premium(value, side)

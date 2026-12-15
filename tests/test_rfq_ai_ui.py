@@ -507,6 +507,48 @@ class RFQAITests(unittest.TestCase):
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("DELETE FROM TRADES_OPC WHERE RFQ_ID=9901")
 
+    def test_create_mixed_solve_persists_one_market_maker_unknown(self):
+        from services import derivatives_prototype as ui
+        from services.derivatives_execution.workflow import accepted_quote, snapshot, source_key
+        from services.derivatives_quotes import save_quote
+        from services.derivatives_strategy import draft_from_strategy
+        from test_derivatives_shared_solves import mixed_solve
+
+        profile = {"user": "Trader Test User", "role": "trader", "key_id": 9002}
+        with self.client.session_transaction() as session:
+            session["user_key_id"] = profile["key_id"]
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("INSERT INTO RFQ_COUNTERPARTY VALUES ('Derivative', 'Mixed Solve Maker', 1)")
+        try:
+            service, sdk = self.sdk_service(TEST_CLASSIFICATION)
+            values = {"rfq-tabs.value": "derivatives", "current-user.data": profile}
+            with patch.object(ui, "DATABASE_PATH", self.db), patch.object(ui, "OpenAIService", return_value=service):
+                created = self.dispatch("dp-modal.opened@", {
+                    **values, "dp-create.n_clicks": 1,
+                    "dp-draft.data": {"mode": "CREATE", "data": draft_from_strategy(mixed_solve())},
+                }, ["dp-create.n_clicks"])
+                self.assertFalse(created["dp-modal"]["opened"])
+                self.assertEqual(sdk.chat.completions.create.call_count, 1)
+                saved, = self.dispatch("dp-saved-records.data", values, ["rfq-tabs.value"])["dp-saved-records"]["data"]
+                self.assertEqual(ui.grid_rows([saved])[0]["quote_label"], "Linked")
+                self.assertIn("Buy Call XXX", saved["rfq_text"])
+                self.assertIn("KI XXX Discrete", saved["rfq_text"])
+                self.assertIn("one shared value (XXX) for Leg 1 Strike, Leg 2 Barrier Level", saved["rfq_text"])
+                self.assertIn("Target premium: 0.05% Bid", saved["rfq_text"])
+            identifier = saved["id"]
+            save_quote(self.db, identifier, "Mixed Solve Maker", {
+                "status": "ACTIVE", "best": True, "value": "101.25", "unit": "Percentage",
+                "delta": "42", "delta_unit": "Percentage",
+            }, profile)
+            source = snapshot(self.db, identifier, profile)
+            quote = accepted_quote(source, source_key(source["quote_options"][0]))
+            self.assertEqual(quote["kind"], "Strike + Barrier Level")
+            first, second = quote["resolved_strategy"]["legs"]
+            self.assertEqual((first["strike"], second["level"], second["strike"]), ("101.25", "101.25", 90))
+        finally:
+            with closing(sqlite3.connect(self.db)) as conn, conn:
+                conn.execute("DELETE FROM RFQ_COUNTERPARTY WHERE NM_COUNTERPARTY='Mixed Solve Maker'")
+
     def test_shared_synthetic_forward_from_extraction_to_execution(self):
         from services import derivatives_prototype as ui
         from services.derivatives_rfq_state import blank

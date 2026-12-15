@@ -26,14 +26,17 @@ from services.derivatives_quotes import (
     DELTA_UNITS, PERCENT_DELTA_LIMIT, configured_makers, display_quotes, normalize_delta_unit,
     quote_edit_role, response_entries, rfq_recipients, save_quote, set_rfq_recipients,
 )
-from services.derivatives_solves import active_solve_legs, solve_choices, validate_forward
+from services.derivatives_solves import (
+    active_solve_legs, linked_solve_choices, solve_characteristics, solve_member_labels, validate_forward,
+)
 from services.derivatives_rfq_state import (
     LOCAL_TZ, RFQ_PRIORITIES, archive_derivative_rfqs, barrier_direction, blank, derivative_deadline,
     derivative_rfq_label, leg, rfq_local_date, solved,
 )
 from services.derivatives_strategy import (
-    CLASSIFICATION_SCHEMA, MAX_TEXT_LENGTH, STRATEGY_SCHEMA,
-    draft_from_strategy, economic_terms, object_schema, strategy_from_draft, unpack_strategy, validate_classification,
+    CLASSIFICATION_SCHEMA, MAX_TEXT_LENGTH, OBSERVATION_TYPES, STRATEGY_SCHEMA,
+    draft_from_strategy, economic_terms, normalize_barrier_description, object_schema, strategy_from_draft,
+    unpack_strategy, validate_classification,
 )
 from services.rfq_notifications import capture_quote_notices, local_stamp
 
@@ -173,6 +176,10 @@ def classify_derivative_rfq(strategy, requester):
 
 
 def draft_derivative_rfq_text(rfq_json, requester, rfq_id):
+    strategy = rfq_json["result"]
+    active = active_solve_legs(strategy)
+    if len(solve_characteristics(active)) > 1:
+        return format_mixed_solve_rfq(strategy, rfq_id, active)
     prompt = PromptStore(DATABASE_PATH).get_active("rfq", RFQ_TEXT_PROMPT_KEY)
     response = OpenAIService(database_path=DATABASE_PATH).extract(
         prompt=prompt, schema=RFQ_TEXT_SCHEMA, schema_name="derivative_rfq_text",
@@ -185,11 +192,53 @@ def draft_derivative_rfq_text(rfq_json, requester, rfq_id):
         text = data["rfq_text"].strip()
         if text:
             if not text.upper().startswith("ERROR:"):
-                return text
+                return normalize_barrier_description(text)
             message = "The model reported incomplete or inconsistent RFQ data. Review the strategy before trying again."
     if response.log_id is not None:
         AIRequestLog(DATABASE_PATH).mark_invalid(response.log_id, error_type="InvalidRFQText", message=message)
     raise ValueError(message)
+
+
+def format_mixed_solve_rfq(strategy, rfq_id, active):
+    """Keep the shared unknown explicit while the live text prompt is unchanged."""
+    suffix = "%" if strategy["unit"] == "Percentage" else ""
+
+    def quote_amount(value):
+        return f"{value}{suffix}"
+
+    reference = f" Ref @{strategy['reference']}" if strategy.get("reference") is not None else ""
+    size_unit = "shs" if strategy["size_unit"] == "Shares" else "BRL"
+    lines = [f"#RFQ-ID-{rfq_id:04d}#", "", f"{strategy['underlying']}{reference}",
+             f"Size: {strategy['size']:,} {size_unit}", f"Quote unit: {strategy['unit']}"]
+    if strategy.get("underlying_enabled"):
+        position = {"BUY": "Client buys", "SELL": "Client sells", "OWN": "Client owns"}.get(strategy["underlying_position"])
+        if position:
+            lines.append(f"{position} underlying")
+        borrow = strategy.get("borrow")
+        if borrow == "Subsidized" and strategy.get("rate") is not None:
+            borrow = f"{borrow} {strategy['rate']}% p.a."
+        if borrow:
+            lines.append(f"Borrow: {borrow}")
+    lines.append("")
+    for index, leg in enumerate(strategy["legs"], start=1):
+        for field, characteristic in (("ratio", "Ratio"), ("strike", "Strike"), ("level", "Barrier Level")):
+            if (field != "level" or leg["barrier"] != "None") and leg["solve"] != characteristic:
+                if leg[field] is None or leg[field] <= 0:
+                    raise ValueError(f"Leg {index} requires a positive {characteristic.lower()}.")
+        strike = "XXX" if leg["solve"] == "Strike" else quote_amount(leg["strike"])
+        line = (f"Leg {index}: {leg['direction']} {leg['option']} {strike} · {leg['exercise_style'] or 'European'}"
+                f" · Ratio {leg['ratio']}% · Venc {leg['maturity']}")
+        if leg["barrier"] != "None":
+            level = "XXX" if leg["solve"] == "Barrier Level" else quote_amount(leg["level"])
+            line += f" · {leg['barrier']} {level}"
+            if leg["observation"]:
+                line += f" {leg['observation']}"
+            if leg["rebate"] is not None:
+                line += f" · Rebate {quote_amount(leg['rebate'])}"
+        lines.append(line)
+    target = "Zero Cost" if strategy["zero"] else f"{quote_amount(strategy['premium'])} {strategy['side']}"
+    lines.extend(("", f"Solve one shared value (XXX) for {solve_member_labels(active)} · Target premium: {target}"))
+    return "\n".join(lines)
 
 
 def reserve_derivative_rfq_id():
@@ -289,7 +338,8 @@ def load_saved_derivative_rfqs(tab, current_user, _status, _refresh, _quotes, _p
         entries = response_entries(responses)
         records.append({**draft, "id": rfq_id, "display_id": derivative_rfq_label(rfq_id, root_id, version),
                         "persisted": True, "requester": requester,
-                        "underlying": ticker or "", "saved_maturity": maturity, "rfq_text": rfq_text,
+                        "underlying": ticker or "", "saved_maturity": maturity,
+                        "rfq_text": normalize_barrier_description(rfq_text),
                         "size": qty if qty is not None else volume, "size_unit": "Shares" if qty is not None else "Financial",
                         "created_at": created, "time": created[11:16] if created else "—",
                         "priority": priority if priority in RFQ_PRIORITIES else "Normal",
@@ -336,7 +386,7 @@ def option_leg(data, item, index, readonly):
     unit = "%" if data["unit"]=="Percentage" else "nominal"
     active = active_solve_legs(data)
     selected = active[0][1] if active else None
-    choices = solve_choices(item)
+    choices = linked_solve_choices(item, active)
     linking = selected and item["solve"] == "None"
     shared = len(active) > 1
     def num(name, label, target=None):
@@ -372,7 +422,7 @@ def option_leg(data, item, index, readonly):
             disabled=readonly or bool(data.get("general_maturity")), size="xs", clearable=True, popoverProps={"zIndex":2200})),
         toggle("barrier", "Barrier"),
         toggle("solve", "Link to existing solve" if linking else "Solve",
-               bool(linking and selected["solve"] not in choices)),
+               not choices),
     ])]
     children.append(reveal_panel({"type":"dp-barrier-row","leg":identity}, item["barrier"]!="None", html.Div([
             html.Strong("Knock-in configuration" if item["barrier"]=="KI" else "Knock-out configuration",id={"type":"dp-barrier-label","leg":identity}),
@@ -380,14 +430,14 @@ def option_leg(data, item, index, readonly):
                     "barrier","Barrier type",["KI","KO"],identity=identity,readonly=readonly),
             num("level",f"Barrier level ({unit})","Barrier Level"),
             field("Barrier direction · auto",dmc.TextInput(id={"type":"dp-barrier-direction","leg":identity},value=barrier_direction(data["unit"],data.get("reference"),item.get("level")) or ("SOLVE" if item["solve"]=="Barrier Level" else ""),placeholder="Above / below reference",readOnly=True,size="xs",tabIndex=-1)),
-            field("Observation",dmc.Select(id=cid("observation",identity),data=["Discrete — Close","Continuous","European"],
+            field("Observation",dmc.Select(id=cid("observation",identity),data=list(OBSERVATION_TYPES),
                 value=item["observation"],disabled=readonly,size="xs",allowDeselect=False,comboboxProps={"withinPortal":False})),
             num("rebate",f"Rebate ({unit}) · optional","Rebate"),
         ],className="dp-leg-extra")))
     children.append(reveal_panel({"type":"dp-target-row","leg":identity}, item["solve"]!="None", html.Div([
             field("Solve for",dmc.Select(id=cid("solve",identity),data=choices,
                 value=item["solve"] if item["solve"]!="None" else None,allowDeselect=False,
-                disabled=readonly or shared,size="xs",comboboxProps={"withinPortal":False}),"dp-solve-dropdown"),
+                disabled=readonly or len(choices) < 2,size="xs",comboboxProps={"withinPortal":False}),"dp-solve-dropdown"),
             html.Span([html.Span(DashIconify(icon="tabler:link", width=13, height=13), **{"aria-hidden": "true"}), " Shared Solve"],
                       id={"type":"dp-shared-solve","leg":identity}, className="dp-shared-solve",
                       hidden=not (shared and item["solve"] != "None")),
@@ -489,6 +539,8 @@ def expected(data):
     if not active:
         return "Structure Premium Bid/Ask"
     solve = active[0][1]["solve"]
+    if len(solve_characteristics(active)) > 1:
+        return "Shared Solve · " + solve_member_labels(active)
     if len(active) > 1:
         return "Shared " + solve + " · Legs " + ", ".join(str(index + 1) for index, _ in active)
     return f"{active[0][1]['option']} {solve}"
@@ -644,10 +696,12 @@ def grid_rows(records, *, show_received=True):
     for d in records:
         selected=solved(d)
         expiry = d["saved_maturity"] or "—"
-        category=selected["solve"].replace(" Level","") if selected else "Premium"
+        active = active_solve_legs(d)
+        category = "Linked" if len(solve_characteristics(active)) > 1 else (
+            selected["solve"].replace(" Level", "") if selected else "Premium")
         target=(fmt(0 if d["zero"] else d["premium"],d["unit"])+" · ") if selected else ""
         structure_text = " / ".join(compact_leg(l, d["unit"]) for l in d["legs"])
-        if len(active_solve_legs(d)) > 1:
+        if len(active) > 1:
             structure_text += " · " + expected(d)
         if structure_text:
             structure_text += " (" + d["unit"].lower() + ")"
@@ -991,7 +1045,8 @@ def share_derivative_rfq(event, opened, context, selected, selection_times, tab,
                     summary = preview(draft_from_strategy(strategy))
                 except (ValueError, TypeError):
                     summary = html.P("No saved strategy preview is available for this RFQ.")
-                return True, context, f"Share RFQ {label}", row[2], summary, guidance, options, initial, "", no_update
+                return (True, context, f"Share RFQ {label}", normalize_barrier_description(row[2]), summary,
+                        guidance, options, initial, "", no_update)
             if not editable:
                 return no_update, None, *([no_update] * 8)
             initial = set(context["initial"]) & makers
@@ -1570,11 +1625,12 @@ def configure_derivatives_tab(tab,search):
           Input("dp-draft","data"),Input("dp-payoff-premium","value"),Input("dp-payoff-strike","value"))
 def refresh_payoff(draft,premium,strike):
     data=draft["data"]
-    solve=solved(data)
+    characteristics = solve_characteristics(active_solve_legs(data))
+    solve = " + ".join(characteristics).lower()
     fixed_premium=solve and (data.get("zero") or isinstance(data.get("premium"),(int,float)))
     return payoff_chart_options(data,premium,strike), {"display":"none"} if fixed_premium else {}, \
         "true" if solve else "false", \
-        "Illustrative SOLVE "+(solve["solve"].lower() if solve else "value")+" ("+("%" if data["unit"]=="Percentage" else "nominal")+") · chart only", \
+        "Illustrative SOLVE "+(solve or "value")+" ("+("%" if data["unit"]=="Percentage" else "nominal")+") · chart only", \
         " The chart treats every barrier as European and checks it only at expiry." if any(l["barrier"]!="None" for l in data["legs"]) else ""
 
 
@@ -1586,8 +1642,7 @@ clientside_callback(ClientsideFunction(namespace="highcharts", function_name="re
           Input("dp-draft","data"),State("dp-payoff-context","data"))
 def reset_payoff_assumptions(draft,previous):
     data=draft["data"]
-    solve=solved(data)
-    context=[data["id"],data["unit"],solve["solve"] if solve else None]
+    context = [data["id"], data["unit"], list(solve_characteristics(active_solve_legs(data)))]
     if context==previous:
         raise PreventUpdate
     return 0,"",context

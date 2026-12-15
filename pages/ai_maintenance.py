@@ -12,6 +12,7 @@ from dash.exceptions import PreventUpdate
 import dash_ag_grid as dag
 import dash_mantine_components as dmc
 
+from services.access import is_master_role
 from services.ai_maintenance import AIMaintenanceService, ALL, UNKNOWN, LOCAL_TZ, local_stamp, scope_value, usage_start
 from services.prompts import PromptConflictError
 from services.activity_maintenance import ActivityMaintenanceService
@@ -198,18 +199,21 @@ def layout():
         dcc.Store(id="aim-query"), dcc.Store(id="aim-selected-chat"), dcc.Store(id="aim-selected-request"),
         dcc.Store(id="aim-link-chat"), dcc.Store(id="aim-backstack", data=[]), dcc.Store(id="aim-active-prompt"),
         dcc.Store(id="aim-reviewed"), dcc.Store(id="aim-history-target"), dcc.Download(id="aim-download"),
-        html.Div([html.H1("AI Maintenance"), html.P([
-            "Activate a master profile in ", dcc.Link("UGM Access", href="/keys"),
-            " to manage prompts and inspect shared AI activity.",
-        ])], id="aim-access", className="aim-panel aim-access"),
+        html.Div([
+            html.H1("AI Maintenance"),
+            html.P("Checking your access…", id="aim-access-message", role="status"),
+        ], id="aim-access", className="aim-panel aim-access"),
         html.Div(id="aim-shell", style={"display": "none"}, children=[
             html.Header(className="aim-header", children=[
                 html.Div([html.Div("UGM / ADMINISTRATION", className="aim-eyebrow"), html.H1("AI Maintenance"),
                           html.P("Activity configuration, prompts, token consumption & investigation")]),
-                html.Div([html.Span("São Paulo time", className="aim-timezone"), button("Refresh", "aim-refresh")], className="aim-actions"),
+                html.Div([
+                    html.Span(id="aim-refreshed", role="status"),
+                    button("Refresh", "aim-refresh"),
+                ], className="aim-actions aim-refresh-actions"),
             ]),
             html.Div(id="aim-feedback", role="status"),
-            html.Div([button("← Back to investigation", "aim-back", disabled=True), html.Span(id="aim-refreshed")], className="aim-backbar"),
+            html.Div(button("← Back to investigation", "aim-back", disabled=True), className="aim-backbar"),
             dcc.Tabs(id="aim-tab", value="usage", className="aim-tabs", children=[
                 dcc.Tab(label=label, value=value, className="aim-tab", selected_className="aim-tab-selected")
                 for value, label in (
@@ -222,10 +226,7 @@ def layout():
             ]),
             activity_maintenance_panel(),
             html.Section(id="aim-usage-panel", children=[
-                html.Div([
-                    html.H2("Usage overview"),
-                    button("Inspect matching requests", "aim-usage-inspect"),
-                ], className="aim-usage-heading"),
+                html.H2("Usage overview", className="aim-usage-heading"),
                 html.Div(className="aim-panel aim-usage-filters", children=[
                     field("Reference date", dcc.DatePickerSingle(id="aim-usage-date", date=today.isoformat(), max_date_allowed=today,
                                                                  display_format="DD MMM YYYY", className="aim-date")),
@@ -244,7 +245,8 @@ def layout():
                         html.H3("Daily usage · YTD"),
                         html.Span(id="aim-usage-calendar-range", className="aim-note"),
                     ], className="aim-usage-section-heading"),
-                    dmc.ScrollArea(id="aim-usage-calendar", type="auto", offsetScrollbars="x", mt="sm"),
+                    dmc.ScrollArea(id="aim-usage-calendar", type="auto", offsetScrollbars="x", mt="md"),
+                    html.Div(id="aim-usage-calendar-scale", className="aim-calendar-scale"),
                 ], className="aim-panel aim-usage-calendar-panel"),
                 html.Section([
                     html.Div([
@@ -252,14 +254,7 @@ def layout():
                             html.H3("Reliability & speed"),
                             html.Div(id="aim-reliability-health", className="aim-reliability-health", role="status"),
                         ]),
-                        html.Div([
-                            html.Fieldset([
-                                html.Legend("Reliability and speed period", className="visually-hidden"),
-                                dcc.RadioItems(id="aim-reliability-period", value="MTD", inline=True, className="aim-period",
-                                               options=[{"label": value, "value": value} for value in ("DLY", "MTD", "YTD")]),
-                            ], className="aim-period-field"),
-                            html.Small(id="aim-reliability-range", className="aim-note"),
-                        ], className="aim-reliability-period"),
+                        html.Small(id="aim-reliability-range", className="aim-note"),
                     ], className="aim-usage-section-heading"),
                     dcc.Loading(html.Div(id="aim-reliability-content"), type="circle", color="#b30e20"),
                 ], className="aim-reliability"),
@@ -377,14 +372,26 @@ def layout():
     Output("aim-chat-status", "options"), Output("aim-request-status", "options"),
     Output("aim-browse-model", "options"), Output("aim-browse-version", "options"),
     Output("aim-prompt-catalog", "data"), Output("aim-prompt", "value"), Output("aim-refreshed", "children"),
+    Output("aim-access-message", "children"),
     Input("current-user", "data"), Input("aim-refresh", "n_clicks"), Input("aim-prompt-refresh", "data"),
     State("aim-prompt", "value"),
 )
 def load_metadata(user, _refresh, _prompt_refresh, selected):
-    empty = ({"display": "none"}, {}, [], [], [], [], [], [], [], [], [], [], None, "")
+    empty = ({"display": "none"}, {}, [], [], [], [], [], [], [], [], [], [], None, "", "")
     engine = service()
     if not engine.authorized(user):
-        return empty
+        profile = engine.identity(user)
+        if not profile or not profile.get("user"):
+            access_message = "Your sign-in could not be verified. Use the account menu to sign in again."
+        elif is_master_role(profile.get("role")):
+            access_message = "The server could not verify your Master access. Refresh the page and contact the app administrator if it continues."
+        else:
+            role = str(profile.get("role") or "").strip() or "no role assigned"
+            access_message = [
+                f"The server signed you in as {profile['user']} ({role}). AI Maintenance requires a Master key. ",
+                dcc.Link("Open UGM Access", href="/keys"),
+            ]
+        return (*empty[:-1], access_message)
     try:
         data = engine.metadata()
         all_options = lambda label, values: [{"label": label, "value": ALL}, *values]
@@ -401,7 +408,7 @@ def load_metadata(user, _refresh, _prompt_refresh, selected):
                 all_options("All statuses", [{"label": s, "value": s} for s in data["statuses"]["chats"]]),
                 all_options("All statuses", [{"label": s, "value": s} for s in data["statuses"]["requests"]]),
                 all_options("All models", data["models"]), all_options("All versions", data["versions"]), prompts, selected_value,
-                "Updated " + engine.now().strftime("%d %b %Y · %H:%M:%S") + " · São Paulo")
+                "Updated at " + engine.now().strftime("%H:%M:%S · %d %b %Y") + " · São Paulo", "")
     except Exception:
         logger.exception("Could not load AI Maintenance metadata")
         return ({}, {"display": "none"}, message("Unable to load AI Maintenance. Try Refresh.", error=True), *empty[3:])
@@ -664,26 +671,30 @@ def usage_table(identity, rows, columns):
 def usage_chart_options(chart_type, height, *, empty=None):
     options = {
         "chart": {"type": chart_type, "height": height, "backgroundColor": "transparent",
-                  "spacing": [8, 8, 8, 8], "style": {"fontFamily": "Arial, sans-serif", "color": "#334155"}},
+                  "spacing": [12, 4, 4, 4], "style": {"fontFamily": "var(--font-body, Arial, sans-serif)"}},
         "title": {"text": None},
         "credits": {"enabled": False},
         "legend": {"enabled": False},
         "lang": {"thousandsSep": ","},
+        "tooltip": {"backgroundColor": "#fff", "borderColor": "#dce4eb", "borderRadius": 8, "padding": 10,
+                    "shadow": False, "style": {"color": "#26364a", "fontSize": "12px"}},
+        "plotOptions": {"series": {"animation": False}},
         "series": [],
     }
     if empty:
         options.update(
-            subtitle={"text": empty, "verticalAlign": "middle", "floating": True},
+            subtitle={"text": empty, "verticalAlign": "middle", "floating": True, "style": {"color": "#657080", "fontSize": "13px"}},
             xAxis={"visible": False}, yAxis={"visible": False},
         )
     return options
 
 
-def usage_chart(chart_id, options):
+def usage_chart(chart_id, options, *, min_height=None):
+    height = options["chart"]["height"] if min_height is None else min_height
     return html.Div([
         dcc.Store(id=f"{chart_id}-options", data=options),
-        html.Div(id=chart_id, style={"minHeight": f"{options['chart']['height']}px"}),
-    ])
+        html.Div(id=chart_id, className="aim-chart-canvas"),
+    ], className="aim-chart", style={"minHeight": f"{height}px"})
 
 
 for chart_id in ("aim-token-flow", "aim-usage-by-person", "aim-model-timing", "aim-tokens-by-outcome"):
@@ -695,23 +706,32 @@ for chart_id in ("aim-token-flow", "aim-usage-by-person", "aim-model-timing", "a
 
 def flow_chart_options(paths):
     if not paths:
-        return usage_chart_options("sankey", 245, empty="No reported tokens in this period")
+        return usage_chart_options("sankey", 245, empty="No tokens to plot for this period")
     stages = ("asset", "activity", "user")
-    palette = {"asset": "#46768b", "activity": "#406c60", "user": "#8b4056"}
-    labels = {stage: sorted({row[stage] for row in paths}) for stage in stages}
-    nodes = [{"id": f"{stage}:{label}", "name": label, "color": palette[stage], "column": column}
-             for column, stage in enumerate(stages) for label in labels[stage]]
+    palette = {"asset": "#5382a2", "activity": "#298477", "user": "#655997"}
+    link_colors = {"asset": "#638fb0", "activity": "#3f9587"}
+    totals = {stage: {} for stage in stages}
     links = {}
     for row in paths:
+        for stage in stages:
+            label = row[stage]
+            totals[stage][label] = totals[stage].get(label, 0) + row["tokens"]
         for left, right in zip(stages, stages[1:]):
-            key = (f"{left}:{row[left]}", f"{right}:{row[right]}")
+            key = (f"{left}:{row[left]}", f"{right}:{row[right]}", link_colors[left])
             links[key] = links.get(key, 0) + row["tokens"]
-    options = usage_chart_options("sankey", max(245, 24 * max(map(len, labels.values())) + 28))
+    labels = {stage: sorted(totals[stage], key=lambda label: (-totals[stage][label], label.casefold())) for stage in stages}
+    nodes = [{"id": f"{stage}:{label}", "name": label, "color": palette[stage], "column": column,
+              "custom": {"label": label if len(label) <= 18 else label[:17].rstrip() + "…"}}
+             for column, stage in enumerate(stages) for label in labels[stage]]
+    options = usage_chart_options("sankey", max(252, 32 * max(map(len, labels.values())) + 36))
+    options["chart"]["spacing"] = [14, 7, 10, 7]
     options["series"] = [{
-        "type": "sankey", "nodes": nodes, "keys": ["from", "to", "weight"],
-        "data": [[source, target, weight] for (source, target), weight in links.items()],
-        "nodePadding": 15, "nodeWidth": 12, "linkOpacity": 0.27,
-        "dataLabels": {"style": {"color": "#334155", "textOutline": "2px #fff"}},
+        "type": "sankey", "nodes": nodes, "keys": ["from", "to", "weight", "color"],
+        "data": [[source, target, weight, color] for (source, target, color), weight in links.items()],
+        "nodePadding": 22, "nodeWidth": 10, "minLinkWidth": 2, "linkOpacity": 0.34, "curveFactor": 0.36,
+        "dataLabels": {"nodeFormat": "{point.options.custom.label}",
+                       "style": {"color": "#253448", "fontSize": "12px", "fontWeight": "600", "textOutline": "3px #fff"}},
+        "states": {"inactive": {"opacity": 0.18}, "hover": {"linkOpacity": 0.65}},
         "tooltip": {
             "nodeFormat": "<b>{point.name}</b><br/>{point.sum:,.0f} tokens",
             "pointFormat": "{point.fromNode.name} → {point.toNode.name}<br/><b>{point.weight:,.0f} tokens</b>",
@@ -727,98 +747,130 @@ def people_chart_options(rows):
         if row["TOTAL_TOKENS"] is not None and row["TOTAL_TOKENS"] > 0:
             tokens[label] = tokens.get(label, 0) + row["TOTAL_TOKENS"]
     if not tokens:
-        return usage_chart_options("pie", 245, empty="No reported tokens in this period")
-    options = usage_chart_options("pie", 245)
+        return usage_chart_options("pie", None, empty="No tokens to plot for this period")
+    ranked = sorted(tokens.items(), key=lambda item: (-item[1], item[0].casefold()))
+    colors = ("#247f73", "#5582a3", "#7769a5", "#bc814b", "#59765e", "#9f5c7b", "#6577a1", "#9c794f")
+    options = usage_chart_options("pie", None)
+    options["chart"]["spacing"] = [6, 4, 6, 4]
+    options["tooltip"].update(headerFormat="", pointFormat="<b>{point.name}</b><br/>{point.y:,.0f} tokens · {point.percentage:.1f}%")
     options.update(
-        colors=["#2a7062", "#53859c", "#954e66", "#9b743e", "#677899", "#5d8060"],
-        legend={"enabled": True, "layout": "horizontal", "align": "center", "verticalAlign": "bottom"},
         custom={"donutTotal": number(sum(tokens.values()))},
-        tooltip={"headerFormat": "", "pointFormat": "<b>{point.name}</b><br/>{point.y:,.0f} tokens · {point.percentage:.1f}%"},
-        series=[{"type": "pie", "innerSize": "71%", "showInLegend": True, "dataLabels": {"enabled": False},
-                 "data": [{"name": label, "y": value} for label, value in tokens.items()]}],
+        series=[{"type": "pie", "innerSize": "75%", "size": "98%", "borderColor": "#fff", "borderWidth": 2,
+                 "dataLabels": {"enabled": False}, "states": {"hover": {"halo": {"size": 4}}},
+                 "data": [{"name": label, "y": value, "color": colors[index % len(colors)]}
+                          for index, (label, value) in enumerate(ranked)]}],
     )
     return options
+
+
+def people_chart(rows):
+    options = people_chart_options(rows)
+    chart = usage_chart("aim-usage-by-person", options, min_height=264)
+    if not options["series"]:
+        return [chart]
+    points = options["series"][0]["data"]
+    total = sum(point["y"] for point in points)
+    return [chart, html.Ul([
+        html.Li([
+            html.Span(className="aim-chart-swatch", style={"backgroundColor": point["color"]}, **{"aria-hidden": "true"}),
+            html.Span(point["name"]),
+            html.Span(f"{point['y'] / total:.1%}", title=f"{number(point['y'])} tokens"),
+        ]) for point in points
+    ], className="aim-people-legend", tabIndex=0, **{"aria-label": "Share of reported tokens by person"})]
 
 
 def usage_bar_options(categories, axis_title, height, *, empty):
     options = usage_chart_options("bar", height, empty=empty if not categories else None)
     if categories:
         options.update(
-            xAxis={"categories": categories, "title": {"text": None}, "labels": {"style": {"color": "#334155"}}},
-            yAxis={"min": 0, "title": {"text": axis_title}, "gridLineColor": "#e7ecf2"},
+            xAxis={"categories": categories, "lineColor": "#dce4eb", "tickLength": 0,
+                   "labels": {"style": {"color": "#334155", "fontSize": "12px", "width": "145px", "textOverflow": "ellipsis"}}},
+            yAxis={"min": 0, "title": {"text": axis_title, "style": {"color": "#657080", "fontSize": "11px"}},
+                   "gridLineColor": "#e9eef3", "tickPixelInterval": 85, "maxPadding": 0.16,
+                   "labels": {"style": {"color": "#657080", "fontSize": "11px"}}},
         )
+        options["plotOptions"]["bar"] = {"borderWidth": 0, "borderRadius": 3, "maxPointWidth": 18, "groupPadding": 0.13}
     return options
 
 
 def reliability_chart_options(data):
     models = data["models"]
-    speed = usage_bar_options([row["model"] for row in models], "Elapsed seconds", max(218, 40 * len(models) + 65),
+    speed = usage_bar_options([row["model"] for row in models], "Elapsed seconds", max(228, 48 * len(models) + 72),
                               empty="No completed calls with recorded timing")
     if models:
         speed.update(
-            legend={"enabled": True, "align": "left", "verticalAlign": "top"},
-            tooltip={"pointFormat": "{series.name}: <b>{point.y:.2f} seconds</b><br/>{point.custom.calls:,.0f} completed calls"},
-            plotOptions={"bar": {"dataLabels": {"enabled": True, "format": "{point.y:.2f}s"}}},
+            legend={"enabled": True, "align": "left", "verticalAlign": "top", "padding": 0, "margin": 16,
+                    "symbolRadius": 2, "itemStyle": {"fontSize": "12px", "fontWeight": "500", "color": "#334155"}},
             series=[{"type": "bar", "name": label, "color": color,
                      "data": [{"y": row[key], "custom": {"calls": row["calls"]}} for row in models]}
-                    for key, label, color in (("median", "Median", "#46768b"), ("p95", "95th percentile", "#8b4056"))],
+                    for key, label, color in (("median", "Median", "#5687ab"), ("p95", "95th percentile", "#655997"))],
         )
+        speed["tooltip"].update(pointFormat="{series.name} · <b>{point.y:.2f} seconds</b><br/>{point.custom.calls:,.0f} completed calls")
+        speed["plotOptions"]["bar"]["dataLabels"] = {
+            "enabled": True, "format": "{point.y:,.2f}s", "style": {"color": "#334155", "textOutline": "none", "fontWeight": "500"},
+        }
     rows = [row for row in data["outcomes"] if row["calls"]]
     labels = {"completed": "Completed", "failed": "Failed", "invalid_response": "Invalid response", "running": "Running"}
-    outcomes = usage_bar_options([labels[row["status"]] for row in rows], "Reported tokens", 218,
+    outcomes = usage_bar_options([labels[row["status"]] for row in rows], "Reported tokens", 228,
                                  empty="No model calls in this period")
     if rows:
-        outcomes["yAxis"]["allowDecimals"] = False
-        colors = {"completed": "#46768b", "failed": "#9d4660", "invalid_response": "#a06a3d", "running": "#8492a3"}
-        points = []
-        for row in rows:
-            point = {"y": row["tokens"], "color": colors[row["status"]],
-                     "custom": {"calls": row["calls"], "reported": row["reported"]}}
-            if row["tokens"] is None or row["tokens"] == 0:
-                point["dataLabels"] = {"enabled": True, "nullFormat": "Unreported", "format": "0"}
-            points.append(point)
+        outcomes["yAxis"].update(allowDecimals=False, tickPixelInterval=105)
+        outcomes["yAxis"]["labels"]["format"] = "{value:,.0f}"
+        outcomes["plotOptions"]["bar"]["dataLabels"] = {
+            "enabled": True, "format": "{point.y:,.0f}", "nullFormat": "Unreported",
+            "style": {"color": "#526177", "fontWeight": "500", "textOutline": "none"},
+        }
+        colors = {"completed": "#247f73", "failed": "#aa586a", "invalid_response": "#ad763b", "running": "#8292a8"}
+        points = [{"y": row["tokens"], "color": colors[row["status"]],
+                   "custom": {"calls": row["calls"], "reported": row["reported"]}} for row in rows]
         coverage = "{point.custom.reported:,.0f} of {point.custom.calls:,.0f} calls reported usage"
-        outcomes.update(
-            tooltip={"pointFormat": "<b>{point.y:,.0f} tokens</b><br/>" + coverage,
-                     "nullFormat": "<b>Unreported</b><br/>" + coverage},
-            series=[{"type": "bar", "name": "Reported tokens", "nullInteraction": True, "data": points}],
-        )
+        outcomes["tooltip"].update(pointFormat="<b>{point.y:,.0f} tokens</b><br/>" + coverage,
+                                   nullFormat="<b>Unreported</b><br/>" + coverage)
+        outcomes["series"] = [{"type": "bar", "name": "Reported tokens", "nullInteraction": True, "data": points}]
     return speed, outcomes
 
 
 @callback(Output("aim-usage-calendar", "children"), Output("aim-usage-calendar-range", "children"),
+          Output("aim-usage-calendar-scale", "children"),
           Input("current-user", "data"), Input("aim-usage-date", "date"), Input("aim-usage-user", "value"),
           Input("aim-usage-workload", "value"), Input("aim-refresh", "n_clicks"))
 def load_usage_calendar(user, as_of, username, workload, _refresh):
     engine = service()
     if not engine.authorized(user):
-        return [], ""
+        return [], "", []
     try:
         rows = {row["day"]: row for row in engine.usage_calendar(as_of, user=username, workload=workload)}
         end = date.fromisoformat(as_of)
         tokens = rows[as_of]["tokens"] if as_of in rows else 0
         label = "Usage unreported" if tokens is None else f"{number(tokens)} tokens"
         data = {day: row["tokens"] for day, row in rows.items() if row["tokens"] is not None}
+        peak = max(data.values(), default=0)
+        colors = ["#e4f2ee", "#b5dbd1", "#76b9a9", "#39897b", "#1b655a"]
         heatmap = dmc.Heatmap(
             id="aim-usage-heatmap", data=data, startDate=usage_start(as_of, "YTD").isoformat(), endDate=as_of,
-            domain=[0, max(1, max(data.values(), default=0))],
-            colors=["#ebeff3", "#cae5dd", "#83bcaa", "#478e79", "#225f50"],
-            rectSize=13, gap=3, splitMonths=True, withOutsideDates=False, withMonthLabels=True,
+            domain=[0, max(1, peak)], colors=colors,
+            rectSize=13, rectRadius=3, gap=4, fontSize=12, weekdaysLabelsWidth=34, monthsLabelsHeight=22,
+            splitMonths=True, withOutsideDates=False, withMonthLabels=True,
             withWeekdayLabels=True, withTooltip=True, getTooltipLabel={"function": "aiUsageDayTooltip", "options": rows},
             **{"aria-label": "Year-to-date reported tokens per day"},
         )
-        return heatmap, f"Through {end:%d %b %Y} · {label} that day · São Paulo"
+        scale = []
+        if peak > 0:
+            scale = [html.Span("0"), html.Span([
+                html.Span(className="aim-calendar-swatch", style={"backgroundColor": color}) for color in colors
+            ], className="aim-calendar-scale-colors", **{"aria-hidden": "true"}), html.Span(f"{number(peak)} tokens")]
+        return heatmap, f"Through {end:%d %b %Y} · {label} that day", scale
     except (ValueError, TypeError):
-        return message("Choose a valid reference date and filters.", error=True), ""
+        return message("Choose a valid reference date and filters.", error=True), "", []
     except Exception:
         logger.exception("Could not load the AI usage calendar")
-        return message("Unable to load the usage calendar. Try Refresh.", error=True), ""
+        return message("Unable to load the usage calendar. Try Refresh.", error=True), "", []
 
 
 @callback(Output("aim-reliability-health", "children"), Output("aim-reliability-range", "children"),
           Output("aim-reliability-content", "children"), Input("current-user", "data"),
           Input("aim-usage-date", "date"), Input("aim-usage-user", "value"), Input("aim-usage-workload", "value"),
-          Input("aim-reliability-period", "value"), Input("aim-refresh", "n_clicks"))
+          Input("aim-period", "value"), Input("aim-refresh", "n_clicks"))
 def load_reliability(user, as_of, username, workload, period, _refresh):
     engine = service()
     if not engine.authorized(user):
@@ -878,16 +930,16 @@ def load_usage(user, as_of, username, workload, period, _refresh):
         ], className="aim-usage-totals")
         charts = html.Div([
             html.Section([
-                html.Div([html.H3("Token flow"), html.Span("Width = reported tokens", className="aim-note")],
+                html.Div([html.H3("Token flow"), html.Span("Width shows reported tokens", className="aim-note")],
                          className="aim-usage-section-heading"),
                 html.Div([html.Span("Asset class"), html.Span("Activity"), html.Span("User")],
                          className="aim-flow-stages", **{"aria-hidden": "true"}),
                 usage_chart("aim-token-flow", flow_chart_options(snapshot["flow"])),
-            ], className="aim-panel aim-usage-plot"),
+            ], className="aim-panel aim-usage-plot aim-flow-panel"),
             html.Section([
                 html.H3("Usage by person"),
-                usage_chart("aim-usage-by-person", people_chart_options(snapshot["users"])),
-            ], className="aim-panel aim-usage-plot"),
+                *people_chart(snapshot["users"]),
+            ], className="aim-panel aim-usage-plot aim-people-panel"),
         ], className="aim-usage-charts")
         details = html.Details([
             html.Summary("Exact values by user, routine and model"),
@@ -1081,10 +1133,10 @@ def show_chat_link(chat_id):
 NAV_PROPS = [("tab", "aim-tab", "value"), *FILTER_PROPS, ("selected_chat", "aim-selected-chat", "data"),
              ("selected_request", "aim-selected-request", "data"), ("prompt", "aim-prompt", "value"),
              ("history_target", "aim-history-target", "data"), ("backstack", "aim-backstack", "data")]
-NAV_BUTTONS = ["aim-usage-inspect", "aim-chat-requests", "aim-request-chat", "aim-log-prompt", "aim-back", "aim-unlink", "aim-today", "aim-mtd", "aim-reset"]
+NAV_BUTTONS = ["aim-chat-requests", "aim-request-chat", "aim-log-prompt", "aim-back", "aim-unlink", "aim-today", "aim-mtd", "aim-reset"]
 
 
-def navigation_changes(engine, trigger, state, usage_scope, *, chat_click=None, request_click=None):
+def navigation_changes(engine, trigger, state, *, chat_click=None, request_click=None):
     """Keep linking and back-navigation independent of component rendering."""
     result = dict(state)
     stack = list(state.get("backstack") or [])
@@ -1100,13 +1152,6 @@ def navigation_changes(engine, trigger, state, usage_scope, *, chat_click=None, 
     elif trigger == "aim-back":
         if stack:
             result.update(stack.pop())
-    elif trigger == "aim-usage-inspect":
-        remember()
-        as_of, user, workload, period = usage_scope
-        start = usage_start(as_of, period).isoformat()
-        clear_requests()
-        result.update(tab="requests", start=start, end=as_of,
-                      user=user, workload=workload, chat_id=None)
     elif trigger == "aim-chat-requests" and state.get("selected_chat") is not None:
         context = engine.linked_context(state["selected_chat"])
         row = context["chat"]
@@ -1149,19 +1194,18 @@ def navigation_changes(engine, trigger, state, usage_scope, *, chat_click=None, 
           Output("aim-nav-status", "children"), *[Input(identity, "n_clicks") for identity in NAV_BUTTONS],
           Input("aim-chats-grid", "cellClicked"), Input("aim-requests-grid", "cellClicked"),
           *[State(identity, prop) for _, identity, prop in NAV_PROPS],
-          State("aim-usage-date", "date"), State("aim-usage-user", "value"), State("aim-usage-workload", "value"),
-          State("aim-period", "value"), State("current-user", "data"), prevent_initial_call=True)
+          State("current-user", "data"), prevent_initial_call=True)
 def navigate(*args):
     offset = len(NAV_BUTTONS)
     chat_click, request_click = args[offset:offset + 2]
     values = args[offset + 2:offset + 2 + len(NAV_PROPS)]
-    usage_scope, user = args[-5:-1], args[-1]
+    user = args[-1]
     engine = service()
     if not engine.authorized(user):
         raise PreventUpdate
     state = dict(zip((key for key, _, _ in NAV_PROPS), values))
     try:
-        result = navigation_changes(engine, ctx.triggered_id, state, usage_scope, chat_click=chat_click, request_click=request_click)
+        result = navigation_changes(engine, ctx.triggered_id, state, chat_click=chat_click, request_click=request_click)
         return (*[result[key] if result.get(key) != state.get(key) else no_update for key, _, _ in NAV_PROPS], [])
     except ValueError as exc:
         return (*[no_update] * len(NAV_PROPS), message(str(exc), error=True))

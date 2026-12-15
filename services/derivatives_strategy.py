@@ -3,12 +3,15 @@
 from contextlib import closing
 from datetime import date
 from math import isfinite
+import re
 import sqlite3
 
 from services.derivatives_rfq_state import blank, common_maturity, leg
 from services.derivatives_solves import normalize_legacy_solves, validate_forward, validate_solve_groups
 
 MAX_TEXT_LENGTH = 500
+OBSERVATION_TYPES = ("Discrete", "Continuous", "European")
+_LEGACY_DISCRETE_LABEL = re.compile(r"\bdiscrete(?:\s*[-–—−]\s*|\s+)close\b", re.IGNORECASE)
 
 
 def choice(*values, nullable=False):
@@ -32,7 +35,7 @@ LEG_FIELDS = {
     "maturity": TEXT,
     "barrier": choice("None", "KI", "KO"),
     "level": NUMBER,
-    "observation": choice("Discrete — Close", "Continuous", "European", nullable=True),
+    "observation": choice(*OBSERVATION_TYPES, nullable=True),
     "rebate": NUMBER,
     "solve": choice("None", "Strike", "Barrier Level", "Rebate"),
     "solve_group": {"type": ["integer", "null"], "enum": [1, None]},
@@ -104,10 +107,22 @@ def validate_classification(classification):
     return classification
 
 
+def normalize_barrier_description(text):
+    return _LEGACY_DISCRETE_LABEL.sub("Discrete", text) if isinstance(text, str) else text
+
+
+def normalize_saved_strategy(strategy):
+    strategy = normalize_legacy_solves(strategy)
+    for leg in strategy["legs"]:
+        if "observation" in leg:
+            leg["observation"] = normalize_barrier_description(leg["observation"])
+    return strategy
+
+
 def unpack_strategy(payload, *, saved=False):
     """Read the extraction or saved envelope, accepting earlier saves as well."""
     if saved and isinstance(payload, dict) and ("legs" in payload or "result" not in payload):
-        return validate_strategy(normalize_legacy_solves({"result": "success", "concerns": [], **payload}))
+        return validate_strategy(normalize_saved_strategy({"result": "success", "concerns": [], **payload}))
     if not isinstance(payload, dict) or payload.keys() != ENVELOPE_FIELDS.keys():
         raise ValueError("The strategy JSON does not match the required fields.")
     concerns = payload["concerns"]
@@ -122,7 +137,7 @@ def unpack_strategy(payload, *, saved=False):
     if terms.keys() != expected:
         raise ValueError("The strategy JSON does not match the required fields.")
     strategy = {**economic_terms(terms), "result": "partial" if concerns else "success", "concerns": concerns}
-    strategy = validate_strategy(normalize_legacy_solves(strategy) if saved else strategy)
+    strategy = validate_strategy(normalize_saved_strategy(strategy) if saved else strategy)
     if strategy["premium"] is not None and strategy["premium"] < 0:
         raise ValueError("Target premium must be a nonnegative magnitude.")
     if saved:

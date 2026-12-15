@@ -83,7 +83,13 @@ class Trade:
 
     @property
     def key(self):
-        return json.dumps([self.system, self.trade_id], separators=(",", ":"))
+        return json.dumps([self.system, self.ledger_id], separators=(",", ":"))
+
+    @property
+    def ledger_id(self):
+        # Separate live IDs from old demo IDs while retaining the demo audit history.
+        table = self.raw.get("source_table")
+        return f"{table}:{self.trade_id}" if table else self.trade_id
 
     @property
     def currency(self):
@@ -147,7 +153,7 @@ def cambio_pnl(trade):
 
 @dataclass(frozen=True)
 class Link:
-    id: int
+    id: str | int
     source: str
     target: str
     method: str

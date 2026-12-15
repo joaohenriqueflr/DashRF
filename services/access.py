@@ -67,6 +67,10 @@ def current_profile(user=None, database_path=None):
             "email": row["EMAIL"], "role": row["ROLE"]}
 
 
+def is_master_role(role):
+    return isinstance(role, str) and role.strip().casefold() == "master"
+
+
 def has_gwm_access(role):
     return str(role or "").strip().lower() in ("gwm", "aps")
 

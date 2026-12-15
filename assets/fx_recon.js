@@ -7,7 +7,8 @@
         quantity: "Signed quantity", gwm_rate: "GWM Rate", ib_rate: "IB Rate", pnl: "PnL (BRL)",
         fx_rate: "FX Rate", dt_begin: "Dt Begin", dt_settl: "Dt Settl", book_date: "Book Date",
         reference_id: "Shared reference", trade_id: "Trade ID", account: "Client account",
-        pair: "Currency pair", direction: "Direction", system: "Source system"
+        pair: "Currency pair", direction: "Direction", system: "Source system",
+        SPREAD: "SPREAD (%)", DT_BOOK: "DT_BOOK (PnL accounting date)"
     };
     const tradeFields = {
         UGM: ["quantity", "gwm_rate", "ib_rate", "pnl", "dt_begin", "dt_settl"],
@@ -130,7 +131,7 @@
         return el("section", {className: "fxr-sidebar-section", "aria-label": "UGM PnL"},
             el("div", {className: "fxr-sidebar-heading"},
                 el("h2", null, "PnL (BRL)"),
-                el("span", {title: "Source UGM PnL by Dt Begin"}, "UGM · " + dateFormat.format(dateFromIso(report.as_of)))),
+                el("span", {title: "Source UGM PnL by DT_REF"}, "UGM · " + dateFormat.format(dateFromIso(report.as_of)))),
             el("div", {className: "fxr-pnl-metrics"},
                 [["dly", "DLY PnL", "UGM PnL on the reporting date"],
                     ["mtd", "MTD PnL", "UGM PnL from the first of the month through the reporting date"]].map(([key, label, help]) => {
@@ -388,9 +389,10 @@
         el("dl", {className: "fxr-card-fields"},
             tradeFields[trade.system].map(field => {
                 const value = trade.fields[field];
+                const label = field === "dt_begin" ? (trade.system === "UGM" ? "Ref Date" : "Dt Start")
+                    : field === "reference_id" ? "Reference" : fieldNames[field];
                 return el("div", {key: field, title: value == null ? undefined : String(value)},
-                    el("dt", null, field === "reference_id" ? "Reference" : fieldNames[field]),
-                    el("dd", null, value || "—"));
+                    el("dt", null, label), el("dd", null, value || "—"));
             })),
         warnings.length > 0 && el("ul", {className: "fxr-card-warnings", "aria-label": "Reconciliation warnings"},
             warnings.map(warning => el("li", {key: warning},
@@ -645,7 +647,7 @@
                         proOptions: {hideAttribution: true}
                     }, el(Background, {variant: BackgroundVariant.Dots, gap: 17, size: 1.15, color: "#cbd5e2"})),
                     !board.nodes.length && el("div", {className: "fxr-empty"},
-                        "No groups match the current filters."),
+                        model.source_trade_count ? "No groups match the current filters." : "No FX trades have been loaded."),
                     linking && model.trades[linking] && el("div", {className: "fxr-link-mode", role: "status"},
                         "Choose a trade to link to " + tradeLabel(model.trades[linking]) + ".",
                         button("Cancel", {className: "fxr-button", onClick: () => setLinking(null)}))),
@@ -671,7 +673,7 @@
         }
         React.useEffect(requestAssets, [flow_script, flow_style]);
         React.useEffect(() => {
-            if (props.model) setModel(previous => !previous || props.model.revision >= previous.revision ? props.model : previous);
+            if (props.model) setModel(props.model);
         }, [props.model]);
         React.useEffect(() => {
             if (!receipt) return;

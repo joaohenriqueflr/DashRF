@@ -10,6 +10,7 @@ import sqlite3
 from statistics import median, quantiles
 from zoneinfo import ZoneInfo
 
+from services.access import is_master_role
 from services.prompts import PromptStore
 
 
@@ -142,16 +143,21 @@ class AIMaintenanceService:
     def authorized(self, user):
         """Recheck the authenticated master identity and its current database role."""
         user = self.identity(user)
-        if not isinstance(user, dict) or not user.get("user") or user.get("role") != "master":
+        if not isinstance(user, dict) or not user.get("user") or not is_master_role(user.get("role")):
             return False
         try:
             with self.connection() as conn:
-                if not self.exists(conn, "USER_KEYS"):
-                    return False
-                return bool(conn.execute("""SELECT 1 FROM USER_KEYS WHERE KEY_ID=? AND USR_NAME=?
-                    AND ROLE='master' AND FL_ACTIVE=1""", (user.get("key_id"), user["user"])).fetchone())
+                return self.has_master_key(conn, user)
         except sqlite3.Error:
             return False
+
+    @staticmethod
+    def has_master_key(conn, user):
+        if not isinstance(user, dict) or not user.get("user") or not is_master_role(user.get("role")):
+            return False
+        row = conn.execute("""SELECT ROLE FROM USER_KEYS WHERE KEY_ID=? AND USR_NAME=? AND FL_ACTIVE=1""",
+                           (user.get("key_id"), user["user"])).fetchone()
+        return row is not None and is_master_role(row[0])
 
     @staticmethod
     def _names(conn):

@@ -6,8 +6,7 @@ from contextlib import closing
 
 from services.derivatives_quotes import TERMS_KEY, response_entries
 from services.derivatives_rfq_state import derivative_rfq_label
-from services.derivatives_solves import normalize_legacy_solves
-from services.derivatives_strategy import unpack_strategy
+from services.derivatives_strategy import normalize_barrier_description, normalize_saved_strategy, unpack_strategy
 from .calculations import calculate_executed_size, final_suggestions
 
 
@@ -37,7 +36,9 @@ def read_execution(conn, rfq_id):
     row = conn.execute("SELECT * FROM TRADES_OPC WHERE RFQ_ID = ?", (rfq_id,)).fetchone()
     if row:
         original = json.loads(row["ORIGINAL_RFQ_JSON"])
-        original["strategy"] = normalize_legacy_solves(original["strategy"])
+        original["strategy"] = normalize_saved_strategy(original["strategy"])
+        if "rfq_text" in original:
+            original["rfq_text"] = normalize_barrier_description(original["rfq_text"])
         quote = json.loads(row["ACCEPTED_QUOTE_JSON"])
         allocations = json.loads(row["ALLOCATIONS_JSON"])
         for allocation in allocations:
@@ -85,7 +86,7 @@ def read_rfq(conn, rfq_id):
                                  terms={key: value for key, value in terms.items() if key != "commentary"})
     original = dict(ticker=row["SEC_NAME"], requester=row["REQUESTER"], maturity=row["DT_MATURITY"],
                     qty=row["QTY"], volume=row["VOLUME"], payload=payload, strategy=strategy, issue=issue,
-                    rfq_text=row["RFQ_STR"] if "RFQ_STR" in row.keys() else None)
+                    rfq_text=normalize_barrier_description(row["RFQ_STR"]) if "RFQ_STR" in row.keys() else None)
     if "RFQ_ROOT_ID" in row.keys() and row["RFQ_ROOT_ID"] is not None:
         original["display_id"] = derivative_rfq_label(rfq_id, row["RFQ_ROOT_ID"], row["RFQ_VERSION"], padded=True)
     return dict(rfq_id=rfq_id, id=None, version=0, original=original, quote=None, allocations=[], events=[],

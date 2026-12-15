@@ -135,7 +135,7 @@ def validate_quote(strategy, quote):
         raise ValueError("Choose the market maker's quote unit.")
     active = active_solve_legs(strategy)
     value = decimal_value(quote.get("value"), "Quote", minimum=ZERO)
-    if active and active[0][1]["solve"] != "Rebate" and value == ZERO:
+    if value == ZERO and any(leg["solve"] != "Rebate" for _, leg in active):
         raise ValueError("A quoted strike or barrier level must be positive.")
     side = quote.get("side") if not active and value != ZERO else None
     if not active and value != ZERO and side not in ("Bid", "Ask"):
