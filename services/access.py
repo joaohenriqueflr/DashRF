@@ -1,6 +1,6 @@
 """Shared profile restrictions for navigation, page routing, and callbacks."""
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 import os
 import secrets
@@ -43,7 +43,7 @@ def load_session_secret(path=None):
     return secret
 
 
-def current_profile(user=None, database_path=None):
+def current_profile(user=None, database_path=None, *, connection=None):
     """Recheck stored identities; a signed login cookie takes priority over UI state."""
     user = user if isinstance(user, dict) else {}
     cookie_id = session.get("user_key_id") if has_request_context() else None
@@ -53,15 +53,22 @@ def current_profile(user=None, database_path=None):
     if key_id is None:
         return user if isinstance(user, dict) and user.get("user") else None
     try:
-        with closing(sqlite3.connect(database_path or DATABASE_PATH)) as conn:
-            conn.row_factory = sqlite3.Row
-            row = conn.execute(
+        if connection is not None:
+            database = nullcontext(connection)
+        else:
+            path = Path(database_path or DATABASE_PATH)
+            if not path.is_file():
+                return None
+            database = closing(sqlite3.connect(path))
+        with database as conn, closing(conn.cursor()) as cursor:
+            cursor.row_factory = sqlite3.Row
+            row = cursor.execute(
                 "SELECT KEY_ID, USR_NAME, EMAIL, ROLE FROM USER_KEYS WHERE KEY_ID=? AND FL_ACTIVE=1",
                 (key_id,),
             ).fetchone()
     except sqlite3.Error:
         return None
-    if row is None or (cookie_id is None and row["USR_NAME"] != (user or {}).get("user")):
+    if row is None or (cookie_id is None and row["USR_NAME"] != user.get("user")):
         return None
     return {"key_id": row["KEY_ID"], "user": row["USR_NAME"],
             "email": row["EMAIL"], "role": row["ROLE"]}

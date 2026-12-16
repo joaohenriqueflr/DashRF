@@ -35,10 +35,10 @@ def populate(path):
     AIRequestLog(path).ensure_schema()
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.executescript("""
-            CREATE TABLE USER_KEYS (KEY_ID INTEGER PRIMARY KEY, USR_NAME TEXT, ROLE TEXT, FL_ACTIVE INTEGER, SECRET_KEY TEXT);
-            INSERT INTO USER_KEYS VALUES (1,'Master','master',1,'do-not-expose-master-secret');
-            INSERT INTO USER_KEYS VALUES (2,'Trader','trader',1,'do-not-expose-trader-secret');
-            INSERT INTO USER_KEYS VALUES (3,'Inactive','master',0,'do-not-expose-inactive-secret');
+            CREATE TABLE USER_KEYS (KEY_ID INTEGER PRIMARY KEY, USR_NAME TEXT, ROLE TEXT, FL_ACTIVE INTEGER, SECRET_KEY TEXT, EMAIL TEXT);
+            INSERT INTO USER_KEYS VALUES (1,'Master','master',1,'do-not-expose-master-secret',NULL);
+            INSERT INTO USER_KEYS VALUES (2,'Trader','trader',1,'do-not-expose-trader-secret',NULL);
+            INSERT INTO USER_KEYS VALUES (3,'Inactive','master',0,'do-not-expose-inactive-secret',NULL);
             CREATE TABLE UGM_ROUTINES (ID_ROUTINE TEXT PRIMARY KEY,NM_ROUTINE TEXT);
             INSERT INTO UGM_ROUTINES VALUES ('NTNB_RUN','NTN-B run'),('DEBTORS','Devedores');
             CREATE TABLE UGM_ROUTINE_CHAT (ID_MESSAGE INTEGER PRIMARY KEY,ID_ROUTINE TEXT,USERNAME TEXT,DT_REF TEXT,
@@ -71,13 +71,14 @@ class MaintenanceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.db = Path(self.temp.name) / "test.db"
+        self.db = Path(self.temp.name) / "João’s Dashboard.db"
         self.prompt = populate(self.db)
         self.engine = AIMaintenanceService(self.db, clock=lambda: NOW)
 
     def test_master_access_rechecks_active_role_and_identity(self):
         self.assertTrue(self.engine.authorized(MASTER))
-        for user in (None, {}, TRADER, {**TRADER, "role": "master"}, {**MASTER, "key_id": 3}, {**MASTER, "user": "Other"}):
+        for user in (None, {}, {"user": "Master", "role": "master"}, TRADER, {**TRADER, "role": "master"},
+                     {**MASTER, "key_id": 3}, {**MASTER, "user": "Other"}):
             self.assertFalse(self.engine.authorized(user))
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE USER_KEYS SET FL_ACTIVE=0 WHERE KEY_ID=1")
@@ -85,19 +86,19 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_signed_master_login_works_with_missing_or_stale_browser_profile(self):
         from flask import Flask, session
+        from services.access import current_profile
 
         server = Flask("maintenance-signed-master")
         server.secret_key = "maintenance-tests-only"
         server.config["DASHRF_PROFILE_ACCESS"] = True
         with closing(sqlite3.connect(self.db)) as conn, conn:
-            conn.execute("ALTER TABLE USER_KEYS ADD COLUMN EMAIL TEXT")
             conn.execute("UPDATE USER_KEYS SET ROLE=' Master ' WHERE KEY_ID=?", (MASTER["key_id"],))
-        with server.test_request_context("/"):
+        with server.test_request_context("/"), patch.object(self.engine, "connection", side_effect=sqlite3.OperationalError):
             session["user_key_id"] = MASTER["key_id"]
             for browser_profile in (None, {}, TRADER, {**MASTER, "role": "trader", "user": "Stale name"}):
                 with self.subTest(browser_profile=browser_profile):
+                    self.assertEqual(self.engine.identity(browser_profile), current_profile(browser_profile, self.db))
                     self.assertTrue(self.engine.authorized(browser_profile))
-                    self.assertEqual(self.engine.identity(browser_profile)["user"], MASTER["user"])
 
     def test_signed_identity_still_rejects_forged_revoked_and_missing_logins(self):
         from flask import Flask, session
@@ -105,8 +106,6 @@ class MaintenanceTests(unittest.TestCase):
         server = Flask("maintenance-signed-restrictions")
         server.secret_key = "maintenance-tests-only"
         server.config["DASHRF_PROFILE_ACCESS"] = True
-        with closing(sqlite3.connect(self.db)) as conn, conn:
-            conn.execute("ALTER TABLE USER_KEYS ADD COLUMN EMAIL TEXT")
         with server.test_request_context("/"):
             self.assertFalse(self.engine.authorized(MASTER))
             session["user_key_id"] = TRADER["key_id"]
@@ -123,8 +122,6 @@ class MaintenanceTests(unittest.TestCase):
         server = Flask("maintenance-signed-activation")
         server.secret_key = "maintenance-tests-only"
         server.config["DASHRF_PROFILE_ACCESS"] = True
-        with closing(sqlite3.connect(self.db)) as conn, conn:
-            conn.execute("ALTER TABLE USER_KEYS ADD COLUMN EMAIL TEXT")
         with server.test_request_context("/"):
             session["user_key_id"] = MASTER["key_id"]
             saved = self.engine.activate_prompt(self.prompt.id, "Reviewed instructions", "model-a", "Test", user=TRADER)
@@ -313,7 +310,7 @@ class MaintenanceTests(unittest.TestCase):
         self.engine.record("chats", 1)
         self.assertEqual(before, self.db.read_bytes())
         self.assertNotIn("do-not-expose", json.dumps(metadata))
-        with self.engine.connection() as conn:
+        with patch.object(Path, "as_uri", side_effect=ValueError("Use the native database path")), self.engine.connection() as conn:
             with self.assertRaises(sqlite3.OperationalError):
                 conn.execute("DELETE FROM AI_REQUEST_LOG")
 
@@ -373,8 +370,6 @@ class MaintenanceUITests(unittest.TestCase):
         (cls.root / "data").mkdir()
         cls.db = cls.root / "data" / "fixed_income.db"
         populate(cls.db)
-        with closing(sqlite3.connect(cls.db)) as conn, conn:
-            conn.execute("ALTER TABLE USER_KEYS ADD COLUMN EMAIL TEXT")
         cls.engine = AIMaintenanceService(cls.db, clock=lambda: NOW)
         cls.page = types.ModuleType("maintenance_ui_page")
         cls.page.__file__ = str(cls.root / "pages" / "ai_maintenance.py")

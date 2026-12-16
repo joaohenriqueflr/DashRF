@@ -10,7 +10,7 @@ import sqlite3
 from statistics import median, quantiles
 from zoneinfo import ZoneInfo
 
-from services.access import is_master_role
+from services.access import current_profile, is_master_role
 from services.prompts import PromptStore
 
 
@@ -116,11 +116,14 @@ class AIMaintenanceService:
 
     @contextmanager
     def connection(self):
-        # Browsing must never initialize, migrate, or create an operational DB.
-        conn = sqlite3.connect(self.database_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15)
-        conn.row_factory = sqlite3.Row
-        conn.create_function("LOCAL_STAMP", 1, local_stamp, deterministic=True)
+        # Use the same native path as RFQ, including paths on shared drives.
+        if not self.database_path.is_file():
+            raise sqlite3.OperationalError("The application database is unavailable.")
+        conn = sqlite3.connect(self.database_path, timeout=15)
         try:
+            conn.execute("PRAGMA query_only = ON")
+            conn.row_factory = sqlite3.Row
+            conn.create_function("LOCAL_STAMP", 1, local_stamp, deterministic=True)
             with conn:
                 yield conn
         finally:
@@ -130,34 +133,17 @@ class AIMaintenanceService:
     def exists(conn, table):
         return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone())
 
-    def identity(self, user):
-        """Resolve the same signed identity used by routing and account login."""
-        from flask import current_app, has_request_context
-
-        if has_request_context() and current_app.config.get("DASHRF_PROFILE_ACCESS"):
-            from services.access import current_profile
-
-            return current_profile(user, self.database_path)
-        return user
+    def identity(self, user, *, connection=None):
+        """Use the same active profile lookup as RFQ."""
+        profile = current_profile(user, self.database_path, connection=connection)
+        return profile if profile and profile.get("key_id") is not None and profile.get("user") else None
 
     def authorized(self, user):
-        """Recheck the authenticated master identity and its current database role."""
-        user = self.identity(user)
-        if not isinstance(user, dict) or not user.get("user") or not is_master_role(user.get("role")):
-            return False
-        try:
-            with self.connection() as conn:
-                return self.has_master_key(conn, user)
-        except sqlite3.Error:
-            return False
+        return self.master_profile(user) is not None
 
-    @staticmethod
-    def has_master_key(conn, user):
-        if not isinstance(user, dict) or not user.get("user") or not is_master_role(user.get("role")):
-            return False
-        row = conn.execute("""SELECT ROLE FROM USER_KEYS WHERE KEY_ID=? AND USR_NAME=? AND FL_ACTIVE=1""",
-                           (user.get("key_id"), user["user"])).fetchone()
-        return row is not None and is_master_role(row[0])
+    def master_profile(self, user, *, connection=None):
+        profile = self.identity(user, connection=connection)
+        return profile if profile and is_master_role(profile["role"]) else None
 
     @staticmethod
     def _names(conn):
@@ -490,8 +476,8 @@ class AIMaintenanceService:
                 ORDER BY VERSION DESC""", (row["FEATURE"], row["PROMPT_KEY"]))]
 
     def activate_prompt(self, prompt_id, instructions, model, comment, *, user):
-        user = self.identity(user)
-        if not self.authorized(user):
+        user = self.master_profile(user)
+        if user is None:
             raise PermissionError("Active master access is required to activate a prompt.")
         row = self.prompt(prompt_id)
         if not row:

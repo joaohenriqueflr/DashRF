@@ -45,17 +45,19 @@ class ActivityMaintenanceService(AIMaintenanceService):
         self.ai_service = ai_service or OpenAIService(database_path=self.database_path)
 
     def _authorize(self, conn, user):
-        user = self.identity(user)
-        if not self.has_master_key(conn, user):
+        user = self.master_profile(user, connection=conn)
+        if user is None:
             raise PermissionError('Ative um perfil master para configurar atividades.')
         return user
 
     @contextmanager
     def write_connection(self, user):
-        conn = sqlite3.connect(self.database_path.resolve().as_uri() + '?mode=rw', uri=True, timeout=30)
-        conn.row_factory = sqlite3.Row
-        conn.execute('PRAGMA foreign_keys=ON')
+        if not self.database_path.is_file():
+            raise sqlite3.OperationalError('The application database is unavailable.')
+        conn = sqlite3.connect(self.database_path, timeout=30)
         try:
+            conn.row_factory = sqlite3.Row
+            conn.execute('PRAGMA foreign_keys=ON')
             with conn:
                 conn.execute('BEGIN IMMEDIATE')
                 self._authorize(conn, user)

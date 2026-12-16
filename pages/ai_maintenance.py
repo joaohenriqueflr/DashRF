@@ -379,19 +379,15 @@ def layout():
 def load_metadata(user, _refresh, _prompt_refresh, selected):
     empty = ({"display": "none"}, {}, [], [], [], [], [], [], [], [], [], [], None, "", "")
     engine = service()
-    if not engine.authorized(user):
-        profile = engine.identity(user)
-        if not profile or not profile.get("user"):
-            access_message = "Your sign-in could not be verified. Use the account menu to sign in again."
-        elif is_master_role(profile.get("role")):
-            access_message = "The server could not verify your Master access. Refresh the page and contact the app administrator if it continues."
-        else:
-            role = str(profile.get("role") or "").strip() or "no role assigned"
-            access_message = [
-                f"The server signed you in as {profile['user']} ({role}). AI Maintenance requires a Master key. ",
-                dcc.Link("Open UGM Access", href="/keys"),
-            ]
-        return (*empty[:-1], access_message)
+    profile = engine.identity(user)
+    if not profile:
+        return (*empty[:-1], "Your sign-in could not be verified. Use the account menu to sign in again.")
+    if not is_master_role(profile["role"]):
+        role = str(profile["role"] or "").strip() or "no role assigned"
+        return (*empty[:-1], [
+            f"The server signed you in as {profile['user']} ({role}). AI Maintenance requires a Master key. ",
+            dcc.Link("Open UGM Access", href="/keys"),
+        ])
     try:
         data = engine.metadata()
         all_options = lambda label, values: [{"label": label, "value": ALL}, *values]

@@ -55,8 +55,8 @@ def populate(path):
     PromptStore(path).seed('routines', ROUTINE, 'Preserve existing rules.', 'test-model')
     PromptStore(path).seed('activity_maintenance', 'configure_activity', 'Test-only maintenance instructions.', 'test-model')
     with engine.connection(immediate=True) as conn:
-        conn.executescript("""CREATE TABLE USER_KEYS(KEY_ID INTEGER PRIMARY KEY,USR_NAME TEXT,ROLE TEXT,FL_ACTIVE INTEGER);
-            INSERT INTO USER_KEYS VALUES(1,'Master','master',1),(2,'Other','master',1),(3,'Trader','trader',1);""")
+        conn.executescript("""CREATE TABLE USER_KEYS(KEY_ID INTEGER PRIMARY KEY,USR_NAME TEXT,ROLE TEXT,FL_ACTIVE INTEGER,EMAIL TEXT);
+            INSERT INTO USER_KEYS VALUES(1,'Master','master',1,NULL),(2,'Other','master',1,NULL),(3,'Trader','trader',1,NULL);""")
 
 
 def upload(text='Bond;Bid\nExample;7.2', name='exemplo.csv'):
@@ -263,18 +263,21 @@ class ActivityMaintenanceTests(unittest.TestCase):
             results = list(workers.map(lambda _: apply(), range(2)))
         self.assertCountEqual(results, ['applied', 'rejected'])
 
-    def test_signed_trader_cookie_wins_over_forged_master_ui_identity(self):
+    def test_signed_role_controls_activity_changes(self):
         from flask import Flask, session
         server = Flask('maintenance_auth_test')
         server.secret_key = 'tests-only'
         server.config['DASHRF_PROFILE_ACCESS'] = True
-        with closing(sqlite3.connect(self.db)) as conn, conn:
-            conn.execute('ALTER TABLE USER_KEYS ADD COLUMN EMAIL TEXT')
         with server.test_request_context('/'):
             session['user_key_id'] = TRADER['key_id']
             self.assertFalse(self.engine.authorized(MASTER))
             with self.assertRaises(PermissionError):
                 self.engine.send(MASTER, ROUTINE, ACTIVITY, 'Exclua esta atividade')
+            session['user_key_id'] = MASTER['key_id']
+            message_id = self.engine.send(TRADER, ROUTINE, ACTIVITY, 'Explique o cronograma')
+            with self.engine.connection() as conn:
+                row = conn.execute('SELECT USER_KEY_ID,USERNAME FROM UGM_ACTIVITY_MAINTENANCE_CHAT WHERE ID_MESSAGE=?', (message_id,)).fetchone()
+            self.assertEqual(tuple(row), (MASTER['key_id'], MASTER['user']))
 
 
 class ReferenceInputTests(unittest.TestCase):
